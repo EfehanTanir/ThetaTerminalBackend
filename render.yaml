@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: thetapane-quant-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: APP_ENV
+        value: production
+      - key: ENFORCE_ORIGIN
+        value: "true"
+      - key: CORS_ORIGINS
+        value: https://terminal.thetapane.com,https://thetapane.com
+      - key: FRED_API_KEY
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: RATE_LIMIT_PER_MIN
+        value: "25"
+      - key: RATE_LIMIT_PER_DAY
+        value: "250"

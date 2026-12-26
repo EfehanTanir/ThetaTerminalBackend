@@ -1,0 +1,199 @@
+"""Regulatory VaR Backtesting & Model Validation (Zero-Lookahead 250 Trading Days).
+
+Implements:
+1. Kupiec (1995) Proportion of Failures (POF) Unconditional Coverage test: LR_uc ~ chi2(1)
+2. Christoffersen (1998) First-Order Markov Independence test: LR_ind ~ chi2(1)
+   and Joint Conditional Coverage test: LR_cc = LR_uc + LR_ind ~ chi2(2)
+3. Basel Committee (BCBS) Traffic Light Framework at 99% VaR over 250 trading days:
+   - 0..4 breaches  -> Green Zone  (k = 3.00, +0.00 add-on)
+   - 5..9 breaches  -> Yellow Zone (k = 3.40, 3.50, 3.65, 3.75, 3.85)
+   - 10+ breaches   -> Red Zone    (k = 4.00, +1.00 add-on)
+
+CRITICAL: Every day t's VaR forecast uses ONLY returns strictly prior to day t (0..t-1),
+eliminating all look-ahead bias.
+"""
+from __future__ import annotations
+
+from typing import Dict, List
+import numpy as np
+
+from app.quant.distributions import chi2_sf_df1, chi2_sf_df2, norm_ppf, student_t_ppf_99
+
+
+def _safe_xlogp(count: int, prob: float) -> float:
+    """Compute count * ln(prob) safely handling 0 * ln(0) = 0."""
+    if count <= 0:
+        return 0.0
+    p = max(float(prob), 1e-15)
+    return float(count) * float(np.log(p))
+
+
+def evaluate_backtest_statistics(
+    realized_returns: np.ndarray,
+    var_envelopes: np.ndarray,
+    alpha: float = 0.01,
+) -> Dict:
+    """Evaluate Kupiec POF, Christoffersen Independence/CC, and Basel Traffic Light.
+
+    Args:
+        realized_returns: 1D array of T daily realized portfolio returns (decimal).
+        var_envelopes: 1D array of T positive-convention 1-day VaR forecasts (decimal).
+        alpha: Tail exception probability (0.01 for 99% VaR).
+    """
+    r = np.asarray(realized_returns, dtype=float)
+    v = np.asarray(var_envelopes, dtype=float)
+    T = len(r)
+    hits_arr = (r < -v).astype(int)
+    x = int(np.sum(hits_arr))
+    p = float(alpha)
+    phat = x / float(T) if T > 0 else 0.0
+
+    # 1. Kupiec POF Likelihood Ratio (LR_uc)
+    ll_null_uc = _safe_xlogp(T - x, 1.0 - p) + _safe_xlogp(x, p)
+    ll_alt_uc = _safe_xlogp(T - x, 1.0 - phat) + _safe_xlogp(x, phat)
+    lr_uc = max(0.0, -2.0 * (ll_null_uc - ll_alt_uc))
+    p_val_uc = chi2_sf_df1(lr_uc)
+
+    # 2. Christoffersen Markov Transition Matrix & Independence (LR_ind)
+    n00 = n01 = n10 = n11 = 0
+    for i in range(1, T):
+        prev_h = int(hits_arr[i - 1])
+        curr_h = int(hits_arr[i])
+        if prev_h == 0 and curr_h == 0:
+            n00 += 1
+        elif prev_h == 0 and curr_h == 1:
+            n01 += 1
+        elif prev_h == 1 and curr_h == 0:
+            n10 += 1
+        else:
+            n11 += 1
+
+    total_trans = n00 + n01 + n10 + n11
+    pi0 = n01 / float(n00 + n01) if (n00 + n01) > 0 else 0.0
+    pi1 = n11 / float(n10 + n11) if (n10 + n11) > 0 else 0.0
+    pi_all = (n01 + n11) / float(total_trans) if total_trans > 0 else 0.0
+
+    ll_null_ind = _safe_xlogp(n00 + n10, 1.0 - pi_all) + _safe_xlogp(n01 + n11, pi_all)
+    ll_alt_ind = (
+        _safe_xlogp(n00, 1.0 - pi0)
+        + _safe_xlogp(n01, pi0)
+        + _safe_xlogp(n10, 1.0 - pi1)
+        + _safe_xlogp(n11, pi1)
+    )
+    lr_ind = max(0.0, -2.0 * (ll_null_ind - ll_alt_ind))
+    p_val_ind = chi2_sf_df1(lr_ind)
+
+    # 3. Christoffersen Conditional Coverage (LR_cc = LR_uc + LR_ind ~ chi2(2))
+    lr_cc = lr_uc + lr_ind
+    p_val_cc = chi2_sf_df2(lr_cc)
+
+    # 4. Exact BCBS Basel Traffic Light Classification (scaled to 250D reference)
+    scaled_x = int(round(x * (250.0 / max(1, T))))
+    yellow_table = {5: 0.40, 6: 0.50, 7: 0.65, 8: 0.75, 9: 0.85}
+    if scaled_x <= 4:
+        zone = "green"
+        plus_factor = 0.00
+    elif scaled_x <= 9:
+        zone = "yellow"
+        plus_factor = yellow_table[scaled_x]
+    else:
+        zone = "red"
+        plus_factor = 1.00
+    multiplier = 3.00 + plus_factor
+
+    return {
+        "T": T,
+        "breaches": x,
+        "obsRatePct": round(phat * 100.0, 4),
+        "expectedBreaches": round(T * p, 2),
+        "lrUc": round(lr_uc, 4),
+        "pValUc": round(p_val_uc, 4),
+        "passUc": bool(p_val_uc > 0.05),
+        "lrInd": round(lr_ind, 4),
+        "pValInd": round(p_val_ind, 4),
+        "passInd": bool(p_val_ind > 0.05),
+        "lrCc": round(lr_cc, 4),
+        "pValCc": round(p_val_cc, 4),
+        "passCc": bool(p_val_cc > 0.05),
+        "n00": n00,
+        "n01": n01,
+        "n10": n10,
+        "n11": n11,
+        "zone": zone,
+        "multiplier": f"{multiplier:.2f}",
+        "plusFactor": f"{plus_factor:.2f}",
+        "hits": [int(h) for h in hits_arr],
+    }
+
+
+def run_rolling_backtest(
+    full_port_returns: np.ndarray,
+    full_dates: List[str],
+    ewma_lambda: float = 0.94,
+    test_days: int = 250,
+    student_t_df: int = 5,
+) -> Dict:
+    """Run strict out-of-sample rolling 1-day 99% VaR backtest over the last 250 trading days.
+
+    Models compared side-by-side:
+    - `mc`: Adaptive EWMA sigma_{t|t-1} scaled by variance-matched Student-t(df=5) 99% quantile
+    - `hist`: Rolling 250-day Historical Simulation 99% VaR (zero look-ahead)
+    - `param`: Rolling 250-day Gaussian Parametric 99% VaR (z = 2.3263)
+    """
+    r = np.asarray(full_port_returns, dtype=float)
+    total_len = len(r)
+    T = min(test_days, max(30, total_len - 30))
+    start_idx = total_len - T
+
+    # Exact 99% quantile of unit-variance Student-t(nu): t_{0.99, nu} * sqrt((nu - 2) / nu)
+    nu = max(3, int(student_t_df))
+    z_norm_99 = norm_ppf(0.99)  # 2.326348
+    z_t_99 = student_t_ppf_99(nu) * np.sqrt((nu - 2.0) / float(nu))  # ~2.6064 for nu=5
+
+    # Pre-warm scalar EWMA variance up to start_idx (strictly using past returns)
+    init_len = min(20, max(5, start_idx))
+    ewma_var = float(np.var(r[:init_len], ddof=1)) if init_len >= 2 else float(np.var(r, ddof=1))
+    for k in range(init_len, start_idx):
+        ewma_var = ewma_lambda * ewma_var + (1.0 - ewma_lambda) * (r[k] ** 2)
+
+    env_mc = np.empty(T, dtype=float)
+    env_hist = np.empty(T, dtype=float)
+    env_param = np.empty(T, dtype=float)
+    realized = r[start_idx:]
+    bt_dates = full_dates[start_idx:]
+
+    for i in range(T):
+        t = start_idx + i
+        # Strictly past rolling window [t - 250, t - 1]
+        win_start = max(0, t - 250)
+        past = r[win_start:t]
+
+        # 1. Adaptive EWMA + Student-t forecast for day t (using ewma_var from t-1)
+        sigma_ewma_t = np.sqrt(max(ewma_var, 1e-12))
+        env_mc[i] = max(1e-4, z_t_99 * sigma_ewma_t)
+
+        # 2. Historical rolling 99% VaR
+        env_hist[i] = max(1e-4, float(np.quantile(-past, 0.99, method="linear")))
+
+        # 3. Rolling Parametric Gaussian 99% VaR
+        sigma_roll = float(np.std(past, ddof=1)) if len(past) >= 2 else sigma_ewma_t
+        mu_roll = float(np.mean(past))
+        env_param[i] = max(1e-4, -mu_roll + z_norm_99 * sigma_roll)
+
+        # Update EWMA variance AFTER observing realized return r[t] for next day t+1
+        ewma_var = ewma_lambda * ewma_var + (1.0 - ewma_lambda) * (r[t] ** 2)
+
+    return {
+        "dates": bt_dates,
+        "returnsPct": [round(float(x) * 100.0, 4) for x in realized],
+        "envelopesPct": {
+            "mc": [round(float(x) * 100.0, 4) for x in env_mc],
+            "hist": [round(float(x) * 100.0, 4) for x in env_hist],
+            "param": [round(float(x) * 100.0, 4) for x in env_param],
+        },
+        "stats": {
+            "mc": evaluate_backtest_statistics(realized, env_mc, alpha=0.01),
+            "hist": evaluate_backtest_statistics(realized, env_hist, alpha=0.01),
+            "param": evaluate_backtest_statistics(realized, env_param, alpha=0.01),
+        },
+    }
