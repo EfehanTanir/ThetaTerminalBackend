@@ -1,0 +1,207 @@
+"""Core Portfolio Risk & Return Mathematics.
+
+Mathematical conventions (institutional standard):
+- Cross-sectional portfolio returns use exact simple discrete returns:
+      R_p,t = sum_i w_i * r_{i,t}
+  (simple returns aggregate linearly across assets; log returns do not).
+- Sample covariance uses Bessel correction (ddof=1).
+- RiskMetrics (1996) EWMA covariance recursion:
+      Sigma_t = lambda * Sigma_{t-1} + (1 - lambda) * r_{t-1} r_{t-1}^T
+  initialized from the first 20-day sample covariance to avoid cold-start bias.
+  By linearity, w^T Sigma_T w identically equals scalar EWMA variance of R_p.
+- Sortino Ratio uses exact second-order Lower Partial Moment (LPM2) target
+  downside deviation across ALL T periods (not std of negative subset alone):
+      TDD = sqrt( (1 / T) * sum_{t=1}^T min(0, R_{p,t} - r_{f,d})^2 )
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Tuple
+import numpy as np
+from scipy import stats
+
+TRADING_DAYS_PER_YEAR = 252.0
+
+
+def ensure_psd(cov: np.ndarray, floor: float = 1e-12) -> np.ndarray:
+    """Symmetrize covariance matrix and floor eigenvalues to guarantee PSD."""
+    sym = 0.5 * (cov + cov.T)
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    if np.all(eigvals >= floor):
+        return sym
+    clipped = np.maximum(eigvals, floor)
+    rebuilt = (eigvecs * clipped) @ eigvecs.T
+    return 0.5 * (rebuilt + rebuilt.T)
+
+
+def compute_sample_covariance(returns: np.ndarray) -> np.ndarray:
+    """Sample daily covariance matrix (N x N) with ddof=1."""
+    if returns.ndim == 1:
+        returns = returns[:, None]
+    cov = np.cov(returns, rowvar=False, ddof=1)
+    cov = np.atleast_2d(cov).astype(float)
+    return ensure_psd(cov)
+
+
+def compute_ewma_covariance(returns: np.ndarray, lam: float = 0.94) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute multivariate RiskMetrics EWMA covariance matrix & scalar daily variance path.
+
+    Args:
+        returns: Array of shape (T, N) of simple daily asset returns.
+        lam: Decay factor (e.g., 0.90, 0.94, 0.97).
+
+    Returns:
+        cov_T: Final (N, N) daily EWMA covariance matrix at end of sample.
+        cov_history: Array of shape (T, N, N) of daily EWMA covariance matrices
+                     where cov_history[t] uses information strictly up to t-1 (pre-t forecast)
+                     for zero-lookahead modeling, and cov_T includes the final day T-1.
+    """
+    T, N = returns.shape
+    init_len = min(20, max(2, T // 5))
+    sigma = compute_sample_covariance(returns[:init_len])
+
+    history = np.empty((T, N, N), dtype=float)
+    for t in range(T):
+        history[t] = sigma
+        r_vec = returns[t]
+        sigma = lam * sigma + (1.0 - lam) * np.outer(r_vec, r_vec)
+
+    cov_T = ensure_psd(sigma)
+    return cov_T, history
+
+
+def compute_correlation_matrix(cov: np.ndarray) -> np.ndarray:
+    """Convert covariance matrix (N x N) into exact correlation matrix with 1.0 diagonal."""
+    std = np.sqrt(np.maximum(np.diag(cov), 1e-16))
+    denom = np.outer(std, std)
+    corr = cov / denom
+    corr = np.clip(corr, -1.0, 1.0)
+    np.fill_diagonal(corr, 1.0)
+    return 0.5 * (corr + corr.T)
+
+
+def compute_core_metrics(
+    returns_matrix: np.ndarray,
+    weights: np.ndarray,
+    benchmark_returns: np.ndarray,
+    dates: List[str],
+    ewma_lambda: float = 0.94,
+    rf_annual_pct: float = 4.25,
+) -> Dict:
+    """Compute full suite of portfolio volatility, drawdown, beta, Sharpe/Sortino, moments, and ENB."""
+    w = np.asarray(weights, dtype=float)
+    w = w / np.sum(w)
+    T, N = returns_matrix.shape
+
+    port_returns = returns_matrix @ w  # Exact linear simple-return aggregation
+
+    # 1. Sample & EWMA daily covariance matrices
+    cov_hist_daily = compute_sample_covariance(returns_matrix)
+    cov_ewma_daily, cov_ewma_hist = compute_ewma_covariance(returns_matrix, lam=ewma_lambda)
+
+    hist_var_daily = float(w @ cov_hist_daily @ w)
+    ewma_var_daily = float(w @ cov_ewma_daily @ w)
+
+    hist_vol_ann = float(np.sqrt(max(hist_var_daily, 1e-16) * TRADING_DAYS_PER_YEAR))
+    ewma_vol_ann = float(np.sqrt(max(ewma_var_daily, 1e-16) * TRADING_DAYS_PER_YEAR))
+
+    # 2. Rolling volatility & Underwater Drawdown series (last 120 trading days for chart)
+    roll_win = min(21, max(5, T // 4))
+    hist_vol_series_all = np.empty(T, dtype=float)
+    ewma_vol_series_all = np.empty(T, dtype=float)
+
+    for t in range(T):
+        start = max(0, t - roll_win + 1)
+        window_slice = port_returns[start : t + 1]
+        if len(window_slice) >= 2:
+            sd = float(np.std(window_slice, ddof=1))
+        else:
+            sd = float(np.sqrt(max(hist_var_daily, 1e-16)))
+        hist_vol_series_all[t] = sd * np.sqrt(TRADING_DAYS_PER_YEAR) * 100.0
+        ewma_vol_series_all[t] = (
+            np.sqrt(max(float(w @ cov_ewma_hist[t] @ w), 1e-16) * TRADING_DAYS_PER_YEAR) * 100.0
+        )
+
+    # Underwater Drawdown over full active lookback window
+    wealth = np.cumprod(1.0 + port_returns)
+    running_peak = np.maximum.accumulate(wealth)
+    dd_all_pct = ((wealth - running_peak) / np.maximum(running_peak, 1e-16)) * 100.0
+    max_drawdown_pct = float(np.min(dd_all_pct))  # <= 0.0
+
+    chart_len = min(120, T)
+    vol_series_hist = [round(float(x), 4) for x in hist_vol_series_all[-chart_len:]]
+    vol_series_ewma = [round(float(x), 4) for x in ewma_vol_series_all[-chart_len:]]
+    dd_series = [round(float(x), 4) for x in dd_all_pct[-chart_len:]]
+    chart_dates = dates[-chart_len:]
+
+    # 3. Portfolio Beta vs aligned benchmark
+    bench = np.asarray(benchmark_returns, dtype=float)
+    if len(bench) == T and float(np.var(bench, ddof=1)) > 1e-14:
+        cov_pb = float(np.cov(port_returns, bench, ddof=1)[0, 1])
+        var_b = float(np.var(bench, ddof=1))
+        port_beta = cov_pb / var_b
+    else:
+        port_beta = 1.0
+
+    # 4. Annualized Mean Return, Sharpe & Exact LPM2 Sortino
+    rf_daily = (1.0 + rf_annual_pct / 100.0) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
+    excess_daily = port_returns - rf_daily
+    mean_excess_daily = float(np.mean(excess_daily))
+    std_excess_daily = float(np.std(excess_daily, ddof=1)) if T > 1 else 1e-8
+
+    sharpe = (
+        (mean_excess_daily / std_excess_daily) * np.sqrt(TRADING_DAYS_PER_YEAR)
+        if std_excess_daily > 1e-12
+        else 0.0
+    )
+
+    downside_diff = np.minimum(0.0, excess_daily)
+    tdd_daily = float(np.sqrt(np.mean(downside_diff ** 2)))  # Exact LPM2 over all T days
+    sortino = (
+        (mean_excess_daily / tdd_daily) * np.sqrt(TRADING_DAYS_PER_YEAR)
+        if tdd_daily > 1e-12
+        else sharpe
+    )
+
+    # 5. Higher-order Distribution Moments (Unbiased Fisher-Pearson Skewness & Excess Kurtosis)
+    skewness = float(stats.skew(port_returns, bias=False)) if T >= 3 else 0.0
+    excess_kurtosis = float(stats.kurtosis(port_returns, fisher=True, bias=False)) if T >= 4 else 0.0
+
+    # 6. Correlation Matrix, Diversification Ratio & Effective Number of Bets (ENB)
+    corr = compute_correlation_matrix(cov_hist_daily)
+    asset_vols_ann = np.sqrt(np.maximum(np.diag(cov_hist_daily), 1e-16) * TRADING_DAYS_PER_YEAR)
+    weighted_standalone_vol = float(np.sum(w * asset_vols_ann))
+    div_ratio = weighted_standalone_vol / max(hist_vol_ann, 1e-12)
+    div_benefit_pct = max(0.0, (1.0 - 1.0 / max(div_ratio, 1.0)) * 100.0)
+
+    # Risk-contribution Herfindahl ENB using EWMA covariance
+    sigma_w = cov_ewma_daily @ w
+    risk_shares = (w * sigma_w) / max(ewma_var_daily, 1e-16)
+    hhi = float(np.sum(risk_shares ** 2))
+    enb = float(1.0 / max(hhi, 1e-12))
+
+    return {
+        "port_returns": port_returns,
+        "cov_hist_daily": cov_hist_daily,
+        "cov_ewma_daily": cov_ewma_daily,
+        "cov_ewma_hist": cov_ewma_hist,
+        "mean_daily_vec": np.mean(returns_matrix, axis=0),
+        "corr": corr,
+        "hist_vol_ann": hist_vol_ann,
+        "ewma_vol_ann": ewma_vol_ann,
+        "hist_vol_pct": hist_vol_ann * 100.0,
+        "ewma_vol_pct": ewma_vol_ann * 100.0,
+        "vol_regime_ratio": ewma_vol_ann / max(hist_vol_ann, 1e-12),
+        "max_drawdown_pct": max_drawdown_pct,
+        "port_beta": float(port_beta),
+        "sharpe": float(sharpe),
+        "sortino": float(sortino),
+        "skewness": skewness,
+        "kurtosis": excess_kurtosis,
+        "div_ratio": float(div_ratio),
+        "div_benefit_pct": float(div_benefit_pct),
+        "enb": enb,
+        "vol_series_hist": vol_series_hist,
+        "vol_series_ewma": vol_series_ewma,
+        "dd_series": dd_series,
+        "chart_dates": chart_dates,
+    }
