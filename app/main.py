@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 
@@ -14,8 +14,8 @@ from app.quant.stress import compute_stress_suite
 from app.quant.var_es import compute_var_es_suite
 from app.schemas import RiskSuiteRequest
 from app.services.cache import cache
-from app.services.market_data import load_aligned_portfolio_dataset
-from app.services.rate_limit import enforce_rate_limit
+from app.services.market_data import load_aligned_portfolio_dataset, search_tickers
+from app.services.rate_limit import enforce_rate_limit, enforce_search_rate_limit
 
 app = FastAPI(
     title="ThetaPane Quantitative Risk API",
@@ -71,6 +71,21 @@ def health_check():
         "redis_cache": cache.redis_enabled,
         "fred_configured": bool(settings.fred_api_key),
         "server_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+@app.get("/v1/tickers/search")
+def search_market_tickers(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=40),
+    limit: int = Query(12, ge=1, le=20),
+):
+    _check_origin_guard(request)
+    enforce_search_rate_limit(request)
+    return {
+        "status": "ok",
+        "query": q,
+        "results": search_tickers(q, limit=limit),
     }
 
 

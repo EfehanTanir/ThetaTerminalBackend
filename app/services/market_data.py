@@ -15,8 +15,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import re
 from typing import Dict, List, Optional, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import numpy as np
@@ -399,3 +401,138 @@ def load_aligned_portfolio_dataset(
             "observations_used": int(len(active_ret_df)),
         },
     }
+
+
+_SEARCH_TICKER_RE = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
+_ALLOWED_QUOTE_TYPES = {
+    "EQUITY",
+    "ETF",
+    "MUTUALFUND",
+    "INDEX",
+    "CRYPTOCURRENCY",
+    "CURRENCY",
+    "FUTURE",
+}
+_TR_ASCII_MAP = str.maketrans("çÇğĞıİöÖşŞüÜ", "cCgGiIoOsSuU")
+_EXCH_DISPLAY_MAP = {
+    "IST": "BIST",
+    "NMS": "NASDAQ",
+    "NGM": "NASDAQ",
+    "NCM": "NASDAQ",
+    "NYQ": "NYSE",
+    "PCX": "NYSE Arca",
+    "ASE": "NYSE American",
+    "GER": "XETRA",
+    "FRA": "Frankfurt",
+    "LSE": "LSE",
+    "PAR": "Euronext",
+    "AMS": "Euronext",
+    "MIL": "Milan",
+    "TYO": "Tokyo",
+    "HKG": "HKEX",
+    "CCC": "CRYPTO",
+    "CCY": "FX",
+}
+
+
+def _query_yahoo_search(q_str: str, count: int = 12) -> List[Dict[str, object]]:
+    encoded = urllib.parse.quote(q_str)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+    }
+    for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
+        url = (
+            f"https://{host}/v1/finance/search"
+            f"?q={encoded}&quotesCount={int(count)}&newsCount=0&enableFuzzyQuery=true"
+        )
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                quotes = payload.get("quotes")
+                if isinstance(quotes, list):
+                    return quotes
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            continue
+    return []
+
+
+def search_tickers(query: str, limit: int = 12) -> List[Dict[str, str]]:
+    """Search global equities, ETFs, BIST (.IS), crypto, FX & TEFAS supported by the engine."""
+    raw = " ".join(str(query or "").strip().split())[:40]
+    if not raw:
+        return []
+
+    q_ascii = raw.translate(_TR_ASCII_MAP)
+    lim = max(1, min(20, int(limit)))
+    cache_key = f"search:v1:{q_ascii.lower()}:{lim}"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, list):
+        return cached
+
+    results: List[Dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _append_item(symbol: str, name: str, exchange: str, qtype: str) -> None:
+        sym = symbol.strip().upper()
+        if not sym or sym in seen or not _SEARCH_TICKER_RE.match(sym):
+            return
+        seen.add(sym)
+        results.append(
+            {
+                "symbol": sym,
+                "name": name.strip() or sym,
+                "exchange": exchange.strip() or "GLOBAL",
+                "type": qtype.strip() or "EQUITY",
+            }
+        )
+
+    # Built-in TEFAS money market fund proxy support
+    ql = q_ascii.lower()
+    if any(tok in ql for tok in ("ppf", "tefas", "para piyasa", "money market")):
+        _append_item("PPF-TR", "TEFAS Money Market Fund", "TEFAS", "MUTUALFUND")
+
+    raw_quotes = _query_yahoo_search(q_ascii, count=max(lim, 12))
+
+    # BIST shorthand boost: if user types a 2-6 char code like "halkb" or "sasa" without ".IS",
+    # check "<CODE>.IS" when not already present so every BIST equity appears immediately.
+    if re.fullmatch(r"[A-Za-z0-9]{2,6}", q_ascii):
+        upper_q = q_ascii.upper()
+        has_bist_match = any(
+            isinstance(item, dict)
+            and str(item.get("symbol", "")).upper().endswith(".IS")
+            and str(item.get("symbol", "")).upper().startswith(upper_q)
+            for item in raw_quotes
+        )
+        if not has_bist_match:
+            bist_quotes = _query_yahoo_search(f"{upper_q}.IS", count=4)
+            raw_quotes = bist_quotes + raw_quotes
+
+    for item in raw_quotes:
+        if not isinstance(item, dict):
+            continue
+        qtype = str(item.get("quoteType") or "").upper()
+        if qtype and qtype not in _ALLOWED_QUOTE_TYPES:
+            continue
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym or not _SEARCH_TICKER_RE.match(sym):
+            continue
+        exch_code = str(item.get("exchange") or "").upper()
+        exch = _EXCH_DISPLAY_MAP.get(
+            exch_code,
+            str(item.get("exchDisp") or exch_code or "GLOBAL"),
+        )
+        if sym.endswith(".IS"):
+            exch = "BIST"
+        name = str(item.get("shortname") or item.get("longname") or sym)
+        _append_item(sym, name, exch, qtype or "EQUITY")
+        if len(results) >= lim:
+            break
+
+    if results:
+        cache.set_json(cache_key, results, ttl_sec=86400)
+    return results

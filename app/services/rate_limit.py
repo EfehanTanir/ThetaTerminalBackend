@@ -50,3 +50,17 @@ def enforce_rate_limit(request: Request) -> None:
                 "Try again tomorrow or contact efehan@thetapane.com for research access."
             ),
         )
+
+
+def enforce_search_rate_limit(request: Request) -> None:
+    """Separate generous rate-limit bucket for live ticker autocomplete."""
+    ip = _extract_client_ip(request)
+    ip_hash = hashlib.sha256(ip.encode("utf-8")).hexdigest()[:16]
+    min_bucket = int(time.time()) // 60
+    key = f"rl:search:{ip_hash}:{min_bucket}"
+    count = cache.incr_with_ttl(key, ttl_sec=65)
+    if count > 90:
+        raise HTTPException(
+            status_code=429,
+            detail="Search rate limit exceeded. Please pause briefly.",
+        )
