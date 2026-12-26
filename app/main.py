@@ -53,6 +53,16 @@ def _check_origin_guard(request: Request) -> None:
             raise HTTPException(status_code=403, detail="Referer not authorized for api.thetapane.com.")
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "ThetaPane Quantitative Risk API",
+        "status": "ok",
+        "health": "/health",
+        "endpoint": "POST /v1/portfolio/risk-suite",
+    }
+
+
 @app.get("/health")
 def health_check():
     return {
