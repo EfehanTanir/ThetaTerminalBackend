@@ -105,6 +105,32 @@ def chi2_sf_df2(x: float) -> float:
     return math.exp(-0.5 * x)
 
 
+def binom_cdf(k: int, n: int, p: float) -> float:
+    """Exact cumulative Binomial probability P(X <= k) for X ~ Binomial(n, p) via log-gamma."""
+    if k < 0:
+        return 0.0
+    if k >= n:
+        return 1.0
+    if p <= 0.0:
+        return 1.0
+    if p >= 1.0:
+        return 0.0
+    log_p = math.log(p)
+    log_1mp = math.log(1.0 - p)
+    lgamma_n1 = math.lgamma(n + 1.0)
+    total = 0.0
+    for i in range(0, k + 1):
+        log_pmf = (
+            lgamma_n1
+            - math.lgamma(i + 1.0)
+            - math.lgamma(n - i + 1.0)
+            + i * log_p
+            + (n - i) * log_1mp
+        )
+        total += math.exp(log_pmf)
+    return min(1.0, max(0.0, total))
+
+
 # Exact 16-digit 99th-percentile quantiles t_{0.99, df} verified against scipy.stats.t.ppf
 _T_99_TABLE = {
     3: 4.540702858568132,

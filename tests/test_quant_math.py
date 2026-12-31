@@ -18,6 +18,7 @@ from scipy import stats
 from app.quant.attribution import compute_euler_attribution
 from app.quant.backtesting import evaluate_backtest_statistics, run_rolling_backtest
 from app.quant.distributions import (
+    binom_cdf,
     chi2_sf_df1,
     chi2_sf_df2,
     norm_pdf,
@@ -230,6 +231,23 @@ def test_kupiec_christoffersen_basel_and_zero_lookahead() -> None:
     st_red = evaluate_backtest_statistics(r_red, env, alpha=0.01)
     assert st_red["zone"] == "red" and st_red["multiplier"] == "4.00"
 
+    # Case E2: Short sample (T = 100) exact Binomial BCBS check (no broken linear 250/T scaling!)
+    # At T=100, p=0.01: x=2 -> F(2)=92.06% < 95% => GREEN (naive linear scaling gave 5 => Yellow!)
+    # x=4 -> F(4)=99.66% => YELLOW (naive linear scaling gave 10 => Red!)
+    # x=6 -> F(6)=99.993% >= 99.99% => RED
+    env100 = np.full(100, 0.02)
+    r100_2 = np.zeros(100); r100_2[[15, 65]] = -0.04
+    st100_2 = evaluate_backtest_statistics(r100_2, env100, alpha=0.01)
+    assert st100_2["zone"] == "green" and st100_2["multiplier"] == "3.00", f"T=100,x=2 must be green: {st100_2}"
+
+    r100_4 = np.zeros(100); r100_4[[10, 30, 50, 70]] = -0.04
+    st100_4 = evaluate_backtest_statistics(r100_4, env100, alpha=0.01)
+    assert st100_4["zone"] == "yellow", f"T=100,x=4 must be yellow: {st100_4}"
+
+    r100_6 = np.zeros(100); r100_6[[5, 20, 35, 50, 65, 80]] = -0.04
+    st100_6 = evaluate_backtest_statistics(r100_6, env100, alpha=0.01)
+    assert st100_6["zone"] == "red" and st100_6["multiplier"] == "4.00", f"T=100,x=6 must be red: {st100_6}"
+
     # Case F: Zero look-ahead bias check in run_rolling_backtest
     rng = np.random.default_rng(123)
     full_r = rng.normal(0.0, 0.012, size=520)
@@ -267,6 +285,15 @@ def test_distributions_match_scipy_machine_precision() -> None:
     for x in (0.0, 0.05, 0.5, 3.841, 5.991, 15.0):
         assert math.isclose(chi2_sf_df1(x), float(stats.chi2.sf(x, df=1)), rel_tol=1e-12, abs_tol=1e-12)
         assert math.isclose(chi2_sf_df2(x), float(stats.chi2.sf(x, df=2)), rel_tol=1e-12, abs_tol=1e-12)
+
+    for n_b in (50, 100, 250):
+        for k_b in range(0, 12):
+            assert math.isclose(
+                binom_cdf(k_b, n_b, 0.01),
+                float(stats.binom.cdf(k_b, n_b, 0.01)),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
 
     for df in (3, 4, 5, 6, 8, 10):
         assert math.isclose(student_t_ppf_99(df), float(stats.t.ppf(0.99, df=df)), rel_tol=1e-12, abs_tol=1e-12)

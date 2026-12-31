@@ -14,10 +14,11 @@ eliminating all look-ahead bias.
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, List
 import numpy as np
 
-from app.quant.distributions import chi2_sf_df1, chi2_sf_df2, norm_ppf, student_t_ppf_99
+from app.quant.distributions import binom_cdf, chi2_sf_df1, chi2_sf_df2, norm_ppf, student_t_ppf_99
 
 
 def _safe_xlogp(count: int, prob: float) -> float:
@@ -87,18 +88,36 @@ def evaluate_backtest_statistics(
     lr_cc = lr_uc + lr_ind
     p_val_cc = chi2_sf_df2(lr_cc)
 
-    # 4. Exact BCBS Basel Traffic Light Classification (scaled to 250D reference)
-    scaled_x = int(round(x * (250.0 / max(1, T))))
-    yellow_table = {5: 0.40, 6: 0.50, 7: 0.65, 8: 0.75, 9: 0.85}
-    if scaled_x <= 4:
-        zone = "green"
-        plus_factor = 0.00
-    elif scaled_x <= 9:
-        zone = "yellow"
-        plus_factor = yellow_table[scaled_x]
+    # 4. Exact BCBS Basel Traffic Light Classification via Cumulative Binomial Distribution
+    # (BCBS 1996 / MAR30: Green < 95%, Yellow [95%, 99.99%), Red >= 99.99% under X ~ Bin(T, p)).
+    # Avoids naive linear scaling (x * 250 / T) which inflates variance by (250/T)^2 when T < 250.
+    cdf_val = binom_cdf(x, T, p) if T > 0 else 0.0
+    if T == 250 and math.isclose(p, 0.01, abs_tol=1e-9):
+        # Official discrete BCBS 250-day lookup (mathematically identical to the Binomial brackets below)
+        yellow_table = {5: 0.40, 6: 0.50, 7: 0.65, 8: 0.75, 9: 0.85}
+        if x <= 4:
+            zone, plus_factor = "green", 0.00
+        elif x <= 9:
+            zone, plus_factor = "yellow", yellow_table[x]
+        else:
+            zone, plus_factor = "red", 1.00
     else:
-        zone = "red"
-        plus_factor = 1.00
+        if cdf_val < 0.95:
+            zone, plus_factor = "green", 0.00
+        elif cdf_val >= 0.9999:
+            zone, plus_factor = "red", 1.00
+        else:
+            zone = "yellow"
+            if cdf_val < 0.985:
+                plus_factor = 0.40
+            elif cdf_val < 0.995:
+                plus_factor = 0.50
+            elif cdf_val < 0.9985:
+                plus_factor = 0.65
+            elif cdf_val < 0.9996:
+                plus_factor = 0.75
+            else:
+                plus_factor = 0.85
     multiplier = 3.00 + plus_factor
 
     return {
@@ -120,6 +139,7 @@ def evaluate_backtest_statistics(
         "n10": n10,
         "n11": n11,
         "zone": zone,
+        "binomCdf": round(cdf_val, 6),
         "multiplier": f"{multiplier:.2f}",
         "plusFactor": f"{plus_factor:.2f}",
         "hits": [int(h) for h in hits_arr],
