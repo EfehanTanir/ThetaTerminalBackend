@@ -310,6 +310,33 @@ def test_stress_correlation_compression_psd_and_vol_increase() -> None:
     rho_after = cov_hi_s[0, 1] / math.sqrt(cov_hi_s[0, 0] * cov_hi_s[1, 1])
     assert rho_after >= 0.92 - 1e-9, f"Stress reduced existing high correlation: {rho_after} < 0.92"
 
+    # Realized empirical crisis returns must NOT be artificially clipped at +150%
+    rng = np.random.default_rng(11)
+    ret_mat = rng.normal(0.0, 0.01, size=(100, 2))
+    st_out = compute_stress_suite(
+        assets_meta=[
+            {"ticker": "THYAO.IS", "name": "THYAO.IS", "color": "#E4E4E7"},
+            {"ticker": "NVDA", "name": "NVDA", "color": "#A1A1AA"},
+        ],
+        weights=np.array([0.5, 0.5]),
+        returns_matrix=ret_mat,
+        cov_ewma_daily=cov,
+        mc_es975_pct=4.0,
+        ewma_vol_ann_pct=20.0,
+        notional=1_000_000.0,
+        factor_returns={},
+        empirical_crisis_shocks={
+            "gfc2008": {"THYAO.IS": -0.5, "NVDA": -0.5},
+            "covid2020": {"THYAO.IS": -0.3, "NVDA": -0.3},
+            "rates2022": {"THYAO.IS": 2.15, "NVDA": -0.55},
+        },
+        custom_stress={"eqGlobal": -18.0, "eqBist": -22.0, "ratesBps": 200.0, "fxPct": 15.0, "corrStress": 0.85},
+    )
+    thyao_row = next(r for r in st_out["rates2022"]["rows"] if r["ticker"] == "THYAO.IS")
+    assert math.isclose(thyao_row["assetShockPct"], 215.0, abs_tol=1e-6), (
+        f"Empirical crisis return was clipped: {thyao_row}"
+    )
+
 
 def test_distributions_match_scipy_machine_precision() -> None:
     for p in (0.01, 0.025, 0.05, 0.5, 0.95, 0.975, 0.99, 0.999):

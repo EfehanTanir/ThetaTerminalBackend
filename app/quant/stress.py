@@ -128,7 +128,8 @@ def compute_stress_suite(
             if key in CRISIS_FACTOR_SHOCKS:
                 emp = empirical_crisis_shocks.get(key, {}).get(ticker)
                 if emp is not None and np.isfinite(emp):
-                    asset_shock = float(np.clip(emp, -0.90, 1.50))
+                    # Realized historical regime return: spot loss cannot exceed -100%, no artificial upside cap
+                    asset_shock = float(max(emp, -1.0))
                 else:
                     cf = CRISIS_FACTOR_SHOCKS[key]
                     asset_shock = _factor_implied_shock(
