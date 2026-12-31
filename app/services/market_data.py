@@ -5,16 +5,20 @@ later requires zero changes to the quantitative engine (`app/quant/`).
 
 Features:
 - Per-ticker 6-hour Redis caching of corporate-action adjusted closes (`Adj Close`).
-- Automatic multi-currency numeraire conversion into user's `base_currency` (USD/TRY/EUR)
-  via aligned FX series (`USDTRY=X`, `EURUSD=X`, `GBPUSD=X`).
-- Live risk-free rate from Federal Reserve Economic Data (FRED API `DGS10` / `EFFR`).
-- Historical crisis window lookup (2008 GFC, Mar 2020 COVID, 2022 Rate Shock) cached 7 days.
-- Transparent `data_meta` tracking exact `last_market_date` and `fetched_at_utc`.
+- Strict multi-currency numeraire conversion into user's `base_currency` (USD/TRY/EUR)
+  with real ticker currency detection (including USD-quoted LSE ETFs) and global FX pairs
+  (TRY, EUR, GBP, JPY, CHF, CAD, HKD, AUD). Never silently skips FX conversion.
+- Maturity-aligned short-term overnight risk-free rates from FRED (`EFFR` for USD,
+  `ECBDFR` for EUR, short-term TRY proxy for TRY).
+- Historical crisis cumulative window returns (2008 GFC, Mar 2020 COVID, Jan–Oct 2022
+  Rate Shock) with inclusive end dates, full-window coverage checks, and base-currency FX.
+- Transparent `data_meta` tracking `last_market_date`, `fetched_at_utc`, and `synthetic_assets`.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import re
 from typing import Dict, List, Optional, Tuple
 import urllib.error
@@ -53,9 +57,25 @@ CRISIS_WINDOWS = {
     "rates2022": ("2022-01-03", "2022-10-14"),
 }
 
+# Supported FX pairs to USD: (yahoo_symbol, mode) where "mul" => USD = local*fx, "div" => USD = local/fx
+FX_TO_USD_SPEC: Dict[str, Tuple[str, str]] = {
+    "TRY": ("USDTRY=X", "div"),
+    "EUR": ("EURUSD=X", "mul"),
+    "GBP": ("GBPUSD=X", "mul"),
+    "JPY": ("JPY=X", "div"),
+    "CHF": ("CHF=X", "div"),
+    "CAD": ("CAD=X", "div"),
+    "HKD": ("HKD=X", "div"),
+    "AUD": ("AUDUSD=X", "mul"),
+}
+
+TRY_SHORT_TERM_PROXY_PCT = float(os.getenv("TRY_RISK_FREE_RATE_PCT", "36.0"))
+_PLAIN_US_RE = re.compile(r"^[A-Z]{1,5}(-[A-Z])?$")
+_CRYPTO_PAIR_RE = re.compile(r"-(USD|EUR|TRY|GBP)$")
+
 
 def infer_asset_currency_and_market(ticker: str) -> Tuple[str, str]:
-    """Infer native trading currency and short exchange label from ticker suffix."""
+    """Infer default trading currency and exchange label from ticker suffix."""
     t = ticker.upper()
     if t == "PPF-TR":
         return "TRY", "TEFAS · TRY"
@@ -67,24 +87,74 @@ def infer_asset_currency_and_market(ticker: str) -> Tuple[str, str]:
         return "EUR", "EURONEXT · EUR"
     if t.endswith(".L"):
         return "GBP", "LSE · GBP"
-    if t.endswith("-USD"):
-        return "USD", "CRYPTO · USD"
+    if t.endswith(".T"):
+        return "JPY", "TYO · JPY"
+    if t.endswith(".HK"):
+        return "HKD", "HKEX · HKD"
+    if t.endswith(".SW"):
+        return "CHF", "SIX · CHF"
+    if t.endswith(".TO"):
+        return "CAD", "TSX · CAD"
+    if t.endswith(".AX"):
+        return "AUD", "ASX · AUD"
+    m_crypto = _CRYPTO_PAIR_RE.search(t)
+    if m_crypto:
+        ccy = m_crypto.group(1)
+        return ccy, f"CRYPTO · {ccy}"
     return "USD", "US · USD"
 
 
+def resolve_asset_currency_and_market(ticker: str) -> Tuple[str, str]:
+    """Resolve actual trading currency using cached Yahoo metadata for ambiguous tickers/exchanges."""
+    t = ticker.upper()
+    inferred_ccy, inferred_mkt = infer_asset_currency_and_market(t)
+    # Fast path only for unambiguous assets (TEFAS, BIST, crypto pairs, plain US tickers like NVDA/BRK-B)
+    if (
+        t == "PPF-TR"
+        or t.endswith(".IS")
+        or inferred_mkt.startswith("CRYPTO")
+        or _PLAIN_US_RE.match(t)
+    ):
+        return inferred_ccy, inferred_mkt
+
+    cache_key = f"ccy:v1:{t}"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, dict) and cached.get("ccy"):
+        ccy = str(cached["ccy"])
+        exch_prefix = inferred_mkt.split("·")[0].strip()
+        return ccy, f"{exch_prefix} · {ccy}"
+
+    try:
+        info = yf.Ticker(t).fast_info
+        raw_ccy = info.get("currency") if hasattr(info, "get") else getattr(info, "currency", None)
+        if raw_ccy:
+            norm = str(raw_ccy).strip().upper()
+            if norm in ("GBP", "GBX"):
+                norm = "GBP"
+            cache.set_json(cache_key, {"ccy": norm}, settings.crisis_cache_ttl_sec)
+            exch_prefix = inferred_mkt.split("·")[0].strip()
+            return norm, f"{exch_prefix} · {norm}"
+    except Exception:
+        pass
+
+    # For unambiguous regional exchanges (not .L which mixes USD/GBP ETFs, and not unknown non-US symbols like ^GDAXI)
+    if inferred_mkt != "US · USD" and not t.endswith(".L"):
+        return inferred_ccy, inferred_mkt
+    raise ValueError(f"Could not verify trading currency for ticker '{t}'.")
+
+
 def fetch_fred_risk_free_rate(base_currency: str) -> Tuple[float, str]:
-    """Fetch annualized risk-free rate (%) from FRED (cached 12h), with sensible fallbacks."""
-    # For TRY base currency, use indicative short-term TRY policy/MMF proxy if no override
+    """Fetch maturity-aligned short-term overnight risk-free rate (%) from FRED (cached 12h)."""
     if base_currency == "TRY":
-        return 38.0, "TCMB-Proxy"
+        return TRY_SHORT_TERM_PROXY_PCT, "TCMB-Overnight-Proxy"
     if base_currency == "EUR":
-        series_id = "ECBDFR"
+        series_id = "ECBDFR"  # ECB Deposit Facility Rate (overnight)
         fallback = 2.50
     else:
-        series_id = "DGS10"
-        fallback = 4.25
+        series_id = "EFFR"    # Effective Federal Funds Rate (overnight, matches ECBDFR maturity)
+        fallback = 4.33
 
-    cache_key = f"fred:rf:{series_id}"
+    cache_key = f"fred:rf:v2:{series_id}"
     cached = cache.get_json(cache_key)
     if isinstance(cached, dict) and "rate" in cached:
         return float(cached["rate"]), str(cached["source"])
@@ -120,12 +190,13 @@ def _fetch_single_series_cached(ticker: str, calendar_days: int) -> Tuple[pd.Ser
     Returns:
         (pd.Series indexed by ISO date str, fetched_at_utc, was_cache_hit)
     """
-    # Synthetic Turkish Money Market Fund proxy (TEFAS PPF-TR accrues steady TRY daily yield)
+    # Synthetic Turkish Money Market Fund proxy aligned to TRY short-term proxy rate
     if ticker.upper() == "PPF-TR":
+        bucket_days = 900 if calendar_days <= 900 else 1900
         end_dt = datetime.now(timezone.utc).date()
-        start_dt = end_dt - timedelta(days=calendar_days)
+        start_dt = end_dt - timedelta(days=bucket_days)
         bdays = pd.bdate_range(start=start_dt, end=end_dt)
-        daily_rate = (1.0 + 0.42) ** (1.0 / 252.0) - 1.0
+        daily_rate = (1.0 + TRY_SHORT_TERM_PROXY_PCT / 100.0) ** (1.0 / 252.0) - 1.0
         nav = 100.0 * np.power(1.0 + daily_rate, np.arange(len(bdays)))
         ser = pd.Series(nav, index=[d.strftime("%Y-%m-%d") for d in bdays], dtype=float)
         return ser, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), True
@@ -182,12 +253,13 @@ def _fetch_single_series_cached(ticker: str, calendar_days: int) -> Tuple[pd.Ser
 
 
 def _fetch_crisis_series(ticker: str, start_s: str, end_s: str) -> Optional[pd.Series]:
-    """Download adjusted close series for a specific historical crisis window."""
+    """Download adjusted close series over [start_s, end_s] INCLUSIVE (yfinance `end` is exclusive)."""
     try:
+        end_inclusive = (pd.Timestamp(end_s) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
         df = yf.download(
             tickers=ticker,
             start=start_s,
-            end=end_s,
+            end=end_inclusive,
             auto_adjust=True,
             progress=False,
             threads=False,
@@ -208,23 +280,91 @@ def _fetch_crisis_series(ticker: str, start_s: str, end_s: str) -> Optional[pd.S
         return None
 
 
+def _convert_series_to_base(
+    series: pd.Series,
+    from_ccy: str,
+    base_ccy: str,
+    fx_map: Dict[str, Optional[pd.Series]],
+) -> pd.Series:
+    """Strictly convert a daily price series from `from_ccy` into `base_ccy` using aligned FX rates.
+
+    Raises ValueError if required FX data is missing or currency is unsupported — never silently
+    skips conversion.
+    """
+    src = from_ccy.upper()
+    dst = base_ccy.upper()
+    if src == dst:
+        return series
+
+    # Step 1: Convert from_ccy -> USD
+    if src == "USD":
+        in_usd = series
+    else:
+        spec = FX_TO_USD_SPEC.get(src)
+        if spec is None:
+            raise ValueError(f"Unsupported asset currency for FX conversion: {src}")
+        fx_sym, mode = spec
+        fx_ser = fx_map.get(fx_sym)
+        if fx_ser is None or fx_ser.empty:
+            raise ValueError(f"FX rate series unavailable for {src} -> USD ({fx_sym})")
+        aligned_fx = (
+            fx_ser.reindex(fx_ser.index.union(series.index))
+            .sort_index()
+            .ffill(limit=5)
+            .bfill(limit=3)
+            .reindex(series.index)
+        )
+        if aligned_fx.isna().any():
+            raise ValueError(f"Incomplete FX rate alignment for {src} -> USD ({fx_sym})")
+        in_usd = (series * aligned_fx) if mode == "mul" else (series / np.maximum(aligned_fx, 1e-6))
+
+    # Step 2: Convert USD -> base_ccy
+    if dst == "USD":
+        return in_usd
+
+    dst_spec = FX_TO_USD_SPEC.get(dst)
+    if dst_spec is None:
+        raise ValueError(f"Unsupported base currency for FX conversion: {dst}")
+    dst_sym, dst_mode = dst_spec
+    dst_fx = fx_map.get(dst_sym)
+    if dst_fx is None or dst_fx.empty:
+        raise ValueError(f"FX rate series unavailable for USD -> {dst} ({dst_sym})")
+    aligned_dst = (
+        dst_fx.reindex(dst_fx.index.union(in_usd.index))
+        .sort_index()
+        .ffill(limit=5)
+        .bfill(limit=3)
+        .reindex(in_usd.index)
+    )
+    if aligned_dst.isna().any():
+        raise ValueError(f"Incomplete FX rate alignment for USD -> {dst} ({dst_sym})")
+    return (in_usd / np.maximum(aligned_dst, 1e-6)) if dst_mode == "mul" else (in_usd * aligned_dst)
+
+
 def _fetch_crisis_return_cached(
     ticker: str,
     crisis_key: str,
     native_ccy: str,
     base_ccy: str,
-    crisis_fx_cache: Dict[str, Optional[pd.Series]],
+    crisis_fx_map: Dict[str, Optional[pd.Series]],
 ) -> Optional[float]:
-    """Fetch empirical peak-to-trough return during a historical crisis window, converted to base_ccy."""
-    cache_key = f"crisis:v2:{crisis_key}:{ticker.upper()}:{base_ccy}"
+    """Fetch empirical cumulative window return (start-to-end) over a historical crisis, converted to base_ccy.
+
+    Verifies full-window coverage (rejects mid-crisis IPOs) and never caches unconverted FX failures.
+    """
+    cache_key = f"crisis:v3:{crisis_key}:{ticker.upper()}:{base_ccy}"
     cached = cache.get_json(cache_key)
     if isinstance(cached, dict) and "ret" in cached:
         return cached["ret"]
 
     start_s, end_s = CRISIS_WINDOWS[crisis_key]
+    start_dt = pd.Timestamp(start_s)
+    end_dt = pd.Timestamp(end_s)
 
     if ticker.upper() == "PPF-TR":
-        local_ret = {"gfc2008": 0.03, "covid2020": 0.01, "rates2022": 0.16}.get(crisis_key, 0.0)
+        # Historical TRY money-market cumulative accrual for each window
+        # (2022 Jan–Oct 14: TCMB policy rate moved 14% -> 12%, ~9.5m TRY accrual ≈ 14%)
+        local_ret = {"gfc2008": 0.04, "covid2020": 0.01, "rates2022": 0.14}.get(crisis_key, 0.0)
         if base_ccy == "TRY":
             cache.set_json(cache_key, {"ret": local_ret}, settings.crisis_cache_ttl_sec)
             return local_ret
@@ -232,14 +372,22 @@ def _fetch_crisis_return_cached(
     else:
         ser = _fetch_crisis_series(ticker, start_s, end_s)
         if ser is None or len(ser) < 5:
+            # Short 1-hour TTL so transient upstream network hiccups are not cached for 7 days
+            cache.set_json(cache_key, {"ret": None}, ttl_sec=3600)
+            return None
+        # Reject mid-crisis IPOs or early delistings: asset must span both start and end of regime
+        first_dt = pd.Timestamp(ser.index[0])
+        last_dt = pd.Timestamp(ser.index[-1])
+        if first_dt > start_dt + pd.Timedelta(days=10) or last_dt < end_dt - pd.Timedelta(days=10):
             cache.set_json(cache_key, {"ret": None}, settings.crisis_cache_ttl_sec)
             return None
 
     if native_ccy != base_ccy:
-        fx_usdtry = crisis_fx_cache.get(f"{crisis_key}:USDTRY=X")
-        fx_eurusd = crisis_fx_cache.get(f"{crisis_key}:EURUSD=X")
-        fx_gbpusd = crisis_fx_cache.get(f"{crisis_key}:GBPUSD=X")
-        ser = _convert_series_to_base(ser, native_ccy, base_ccy, fx_usdtry, fx_eurusd, fx_gbpusd)
+        try:
+            ser = _convert_series_to_base(ser, native_ccy, base_ccy, crisis_fx_map)
+        except ValueError:
+            # Missing crisis FX data: do NOT cache bogus unconverted return; fall back to OLS imputation
+            return None
 
     if len(ser) < 2 or float(ser.iloc[0]) <= 0:
         cache.set_json(cache_key, {"ret": None}, settings.crisis_cache_ttl_sec)
@@ -248,45 +396,6 @@ def _fetch_crisis_return_cached(
     ret = float((ser.iloc[-1] / ser.iloc[0]) - 1.0)
     cache.set_json(cache_key, {"ret": ret}, settings.crisis_cache_ttl_sec)
     return ret
-
-
-def _convert_series_to_base(
-    series: pd.Series,
-    from_ccy: str,
-    base_ccy: str,
-    fx_usdtry: Optional[pd.Series],
-    fx_eurusd: Optional[pd.Series],
-    fx_gbpusd: Optional[pd.Series],
-) -> pd.Series:
-    """Convert a daily price series from `from_ccy` into `base_ccy` using aligned FX rates."""
-    if from_ccy == base_ccy:
-        return series
-
-    # Step 1: Convert from_ccy -> USD
-    if from_ccy == "USD":
-        in_usd = series
-    elif from_ccy == "TRY" and fx_usdtry is not None:
-        aligned_fx = fx_usdtry.reindex(series.index).ffill().bfill()
-        in_usd = series / np.maximum(aligned_fx, 1e-6)
-    elif from_ccy == "EUR" and fx_eurusd is not None:
-        aligned_fx = fx_eurusd.reindex(series.index).ffill().bfill()
-        in_usd = series * aligned_fx
-    elif from_ccy == "GBP" and fx_gbpusd is not None:
-        aligned_fx = fx_gbpusd.reindex(series.index).ffill().bfill()
-        in_usd = series * aligned_fx
-    else:
-        in_usd = series
-
-    # Step 2: Convert USD -> base_ccy
-    if base_ccy == "USD":
-        return in_usd
-    if base_ccy == "TRY" and fx_usdtry is not None:
-        aligned_fx = fx_usdtry.reindex(in_usd.index).ffill().bfill()
-        return in_usd * aligned_fx
-    if base_ccy == "EUR" and fx_eurusd is not None:
-        aligned_fx = fx_eurusd.reindex(in_usd.index).ffill().bfill()
-        return in_usd / np.maximum(aligned_fx, 1e-6)
-    return in_usd
 
 
 def load_aligned_portfolio_dataset(
@@ -301,7 +410,8 @@ def load_aligned_portfolio_dataset(
 
     bench_ticker, bench_ccy = BENCHMARK_TICKERS.get(benchmark_key, ("^GSPC", "USD"))
 
-    all_asset_ccys = {infer_asset_currency_and_market(t)[0] for t in tickers}
+    resolved_info = [resolve_asset_currency_and_market(t) for t in tickers]
+    all_asset_ccys = {ccy for ccy, _ in resolved_info}
     all_asset_ccys.add(bench_ccy)
     all_asset_ccys.add(base_currency)
 
@@ -318,20 +428,25 @@ def load_aligned_portfolio_dataset(
         except Exception:
             return None
 
-    fx_usdtry = _safe_fx("USDTRY=X") if ("TRY" in all_asset_ccys or True) else None
-    fx_eurusd = _safe_fx("EURUSD=X") if "EUR" in all_asset_ccys else None
-    fx_gbpusd = _safe_fx("GBPUSD=X") if "GBP" in all_asset_ccys else None
+    # Fetch all required FX pairs (+ USDTRY=X for FX stress factor)
+    needed_fx_syms = {"USDTRY=X"}
+    for ccy in all_asset_ccys:
+        if ccy != "USD" and ccy in FX_TO_USD_SPEC:
+            needed_fx_syms.add(FX_TO_USD_SPEC[ccy][0])
+    fx_map: Dict[str, Optional[pd.Series]] = {sym: _safe_fx(sym) for sym in needed_fx_syms}
 
-    # Fetch portfolio positions
+    # Fetch portfolio positions and strictly convert to base_currency
     price_cols: Dict[str, pd.Series] = {}
     assets_meta: List[Dict] = []
-    for idx, t in enumerate(tickers):
-        native_ccy, market_label = infer_asset_currency_and_market(t)
+    synthetic_assets: List[str] = []
+    for idx, (t, (native_ccy, market_label)) in enumerate(zip(tickers, resolved_info)):
+        if t.upper() == "PPF-TR":
+            synthetic_assets.append("PPF-TR")
         raw_ser, ts, hit = _fetch_single_series_cached(t, needed_calendar_days)
         if ts:
             fetched_timestamps.append(ts)
         cache_hits.append(hit)
-        conv_ser = _convert_series_to_base(raw_ser, native_ccy, base_currency, fx_usdtry, fx_eurusd, fx_gbpusd)
+        conv_ser = _convert_series_to_base(raw_ser, native_ccy, base_currency, fx_map)
         price_cols[t] = conv_ser
         assets_meta.append(
             {
@@ -343,27 +458,28 @@ def load_aligned_portfolio_dataset(
             }
         )
 
-    # Fetch benchmark & stress proxy factors
+    # Fetch benchmark (converted to base_currency)
     bench_raw, b_ts, b_hit = _fetch_single_series_cached(bench_ticker, needed_calendar_days)
     if b_ts:
         fetched_timestamps.append(b_ts)
     cache_hits.append(b_hit)
-    bench_conv = _convert_series_to_base(bench_raw, bench_ccy, base_currency, fx_usdtry, fx_eurusd, fx_gbpusd)
+    bench_conv = _convert_series_to_base(bench_raw, bench_ccy, base_currency, fx_map)
 
-    def _safe_factor(sym: str, ccy: str) -> Optional[pd.Series]:
+    # Fetch stress factors in NATIVE currency so OLS betas never double-count FX when base_currency != USD
+    def _safe_native_factor(sym: str) -> Optional[pd.Series]:
         try:
             s, _, _ = _fetch_single_series_cached(sym, needed_calendar_days)
-            return _convert_series_to_base(s, ccy, base_currency, fx_usdtry, fx_eurusd, fx_gbpusd)
+            return s
         except Exception:
             return None
 
-    fac_spx = bench_conv if bench_ticker == "^GSPC" else _safe_factor("^GSPC", "USD")
-    fac_bist = bench_conv if bench_ticker == "XU100.IS" else _safe_factor("XU100.IS", "TRY")
-    fac_tlt = _safe_factor("TLT", "USD")
+    fac_spx = bench_raw if bench_ticker == "^GSPC" else _safe_native_factor("^GSPC")
+    fac_bist = bench_raw if bench_ticker == "XU100.IS" else _safe_native_factor("XU100.IS")
+    fac_tlt = _safe_native_factor("TLT")
 
     # Detect pure-crypto vs equity/mixed calendar to avoid artificial 0% weekend equity returns
     is_all_crypto = all(
-        infer_asset_currency_and_market(t)[1].startswith("CRYPTO") for t in tickers
+        mkt.startswith("CRYPTO") for _, mkt in resolved_info
     )
     ann_days = 365.0 if is_all_crypto else 252.0
 
@@ -377,9 +493,10 @@ def load_aligned_portfolio_dataset(
         price_df = price_df.loc[dt_idx.dayofweek < 5]
     price_df = price_df.ffill(limit=3).dropna()
 
-    if len(price_df) < 40:
+    if len(price_df) < 61:
         raise ValueError(
-            "Insufficient overlapping trading days across selected tickers to compute covariance."
+            "Insufficient overlapping trading days across selected tickers "
+            "(minimum 61 price observations / 60 return days required for risk & backtesting)."
         )
 
     # Compute exact simple discrete daily returns
@@ -388,7 +505,7 @@ def load_aligned_portfolio_dataset(
     active_len = min(lookback_days, len(full_ret_df))
     active_ret_df = full_ret_df.iloc[-active_len:]
 
-    # Align benchmark & factor returns to active window
+    # Align benchmark & native factor returns to active window
     bench_ret = bench_conv.reindex(price_df.index).ffill(limit=3).pct_change().reindex(active_ret_df.index).fillna(0.0)
 
     def _align_factor(ser: Optional[pd.Series]) -> np.ndarray:
@@ -401,29 +518,25 @@ def load_aligned_portfolio_dataset(
         "spx": _align_factor(fac_spx),
         "bist": _align_factor(fac_bist),
         "tlt": _align_factor(fac_tlt),
-        "fx": _align_factor(fx_usdtry),
+        "fx": _align_factor(fx_map.get("USDTRY=X")),
     }
 
-    # Fetch empirical crisis peak-to-trough returns converted into base_currency (cached 7d)
-    crisis_fx_cache: Dict[str, Optional[pd.Series]] = {}
+    # Fetch empirical crisis cumulative window returns converted into base_currency (cached 7d)
+    crisis_fx_by_key: Dict[str, Dict[str, Optional[pd.Series]]] = {k: {} for k in CRISIS_WINDOWS}
     need_fx_ccys = {m["nativeCurrency"] for m in assets_meta if m["nativeCurrency"] != base_currency}
     if need_fx_ccys:
-        fx_syms = set()
-        if "TRY" in need_fx_ccys or base_currency == "TRY":
-            fx_syms.add("USDTRY=X")
-        if "EUR" in need_fx_ccys or base_currency == "EUR":
-            fx_syms.add("EURUSD=X")
-        if "GBP" in need_fx_ccys:
-            fx_syms.add("GBPUSD=X")
+        crisis_fx_syms = set()
+        for ccy in need_fx_ccys | {base_currency}:
+            if ccy != "USD" and ccy in FX_TO_USD_SPEC:
+                crisis_fx_syms.add(FX_TO_USD_SPEC[ccy][0])
         for c_key, (start_s, end_s) in CRISIS_WINDOWS.items():
-            for fx_sym in fx_syms:
-                # Only download crisis FX if at least one asset misses the v2 crisis cache
-                if any(
-                    cache.get_json(f"crisis:v2:{c_key}:{m['ticker'].upper()}:{base_currency}") is None
-                    and m["nativeCurrency"] != base_currency
-                    for m in assets_meta
-                ):
-                    crisis_fx_cache[f"{c_key}:{fx_sym}"] = _fetch_crisis_series(fx_sym, start_s, end_s)
+            if any(
+                cache.get_json(f"crisis:v3:{c_key}:{m['ticker'].upper()}:{base_currency}") is None
+                and m["nativeCurrency"] != base_currency
+                for m in assets_meta
+            ):
+                for fx_sym in crisis_fx_syms:
+                    crisis_fx_by_key[c_key][fx_sym] = _fetch_crisis_series(fx_sym, start_s, end_s)
 
     empirical_crisis_shocks: Dict[str, Dict[str, Optional[float]]] = {
         "gfc2008": {},
@@ -434,7 +547,7 @@ def load_aligned_portfolio_dataset(
         for meta in assets_meta:
             t = meta["ticker"]
             empirical_crisis_shocks[c_key][t] = _fetch_crisis_return_cached(
-                t, c_key, meta["nativeCurrency"], base_currency, crisis_fx_cache
+                t, c_key, meta["nativeCurrency"], base_currency, crisis_fx_by_key[c_key]
             )
 
     rf_pct, rf_source = fetch_fred_risk_free_rate(base_currency)
@@ -466,6 +579,7 @@ def load_aligned_portfolio_dataset(
             "rf_rate_pct": round(rf_pct, 2),
             "rf_source": rf_source,
             "observations_used": int(len(active_ret_df)),
+            "synthetic_assets": synthetic_assets,
         },
     }
 

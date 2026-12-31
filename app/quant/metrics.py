@@ -128,9 +128,9 @@ def compute_core_metrics(
             np.sqrt(max(float(w @ cov_ewma_eod[t] @ w), 1e-16) * ann) * 100.0
         )
 
-    # Underwater Drawdown over full active lookback window
+    # Underwater Drawdown over full active lookback window (anchor initial HWM at 1.0 so Day-1 losses are captured)
     wealth = np.cumprod(1.0 + port_returns)
-    running_peak = np.maximum.accumulate(wealth)
+    running_peak = np.maximum.accumulate(np.maximum(wealth, 1.0))
     dd_all_pct = ((wealth - running_peak) / np.maximum(running_peak, 1e-16)) * 100.0
     max_drawdown_pct = float(np.min(dd_all_pct))  # <= 0.0
 
@@ -140,14 +140,14 @@ def compute_core_metrics(
     dd_series = [round(float(x), 4) for x in dd_all_pct]
     chart_dates = list(dates)
 
-    # 3. Portfolio Beta vs aligned benchmark
+    # 3. Portfolio Beta vs aligned benchmark (returns None honestly if benchmark is unavailable/flat)
     bench = np.asarray(benchmark_returns, dtype=float)
-    if len(bench) == T and float(np.var(bench, ddof=1)) > 1e-14:
+    if len(bench) == T and T >= 2 and float(np.var(bench, ddof=1)) > 1e-14:
         cov_pb = float(np.cov(port_returns, bench, ddof=1)[0, 1])
         var_b = float(np.var(bench, ddof=1))
-        port_beta = cov_pb / var_b
+        port_beta = float(cov_pb / var_b)
     else:
-        port_beta = 1.0
+        port_beta = None
 
     # 4. Annualized Geometric Return (CAGR), Calmar, Sharpe & Exact LPM2 Sortino
     final_wealth = float(wealth[-1]) if T > 0 else 1.0
@@ -186,15 +186,16 @@ def compute_core_metrics(
     excess_kurtosis = sample_excess_kurtosis(port_returns) if T >= 4 else 0.0
 
     # 6. Correlation Matrix, Diversification Ratio & Effective Number of Bets (ENB)
+    # All three use sample covariance (`cov_hist_daily`) consistently over the active lookback window.
     corr = compute_correlation_matrix(cov_hist_daily)
     asset_vols_ann = np.sqrt(np.maximum(np.diag(cov_hist_daily), 1e-16) * ann)
     weighted_standalone_vol = float(np.sum(w * asset_vols_ann))
     div_ratio = weighted_standalone_vol / max(hist_vol_ann, 1e-12)
     div_benefit_pct = max(0.0, (1.0 - 1.0 / max(div_ratio, 1.0)) * 100.0)
 
-    # Risk-contribution Herfindahl ENB using EWMA covariance
-    sigma_w = cov_ewma_daily @ w
-    risk_shares = (w * sigma_w) / max(ewma_var_daily, 1e-16)
+    # Risk-contribution Herfindahl ENB using the same sample covariance matrix
+    sigma_w = cov_hist_daily @ w
+    risk_shares = (w * sigma_w) / max(hist_var_daily, 1e-16)
     hhi = float(np.sum(risk_shares ** 2))
     enb = float(1.0 / max(hhi, 1e-12))
 
@@ -214,7 +215,7 @@ def compute_core_metrics(
         "ewma_vol_pct": ewma_vol_ann * 100.0,
         "vol_regime_ratio": ewma_vol_ann / max(hist_vol_ann, 1e-12),
         "max_drawdown_pct": max_drawdown_pct,
-        "port_beta": float(port_beta),
+        "port_beta": port_beta,
         "sharpe": float(sharpe),
         "sortino": float(sortino),
         "skewness": skewness,

@@ -63,8 +63,13 @@ def _acerbi_tasche_var_es(losses: np.ndarray, alpha: float) -> tuple[float, floa
 
 def _compound_horizon_returns(daily_returns: np.ndarray, horizon_days: int) -> np.ndarray:
     """Compute overlapping h-day compounded portfolio returns."""
-    if horizon_days <= 1 or len(daily_returns) <= horizon_days:
+    if horizon_days <= 1:
         return daily_returns
+    if len(daily_returns) <= horizon_days:
+        raise ValueError(
+            f"Insufficient return observations ({len(daily_returns)}) to compound "
+            f"{horizon_days}-day horizon returns (need > {horizon_days} days)."
+        )
     # Use log1p cumsum for fast, exact O(T) rolling product
     log1p_r = np.log1p(np.clip(daily_returns, -0.9999, None))
     csum = np.concatenate(([0.0], np.cumsum(log1p_r)))

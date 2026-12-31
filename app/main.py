@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
+
+logger = logging.getLogger("thetapane.api")
 
 from app.config import settings
 from app.quant.attribution import compute_euler_attribution
@@ -38,18 +42,32 @@ app.add_middleware(
 )
 
 
+def _extract_origin_from_url(url: str) -> str:
+    """Parse exact scheme://host[:port] origin so prefix tricks like example.com.evil.com fail."""
+    try:
+        p = urlparse(url.strip())
+        if p.scheme in ("http", "https") and p.netloc:
+            return f"{p.scheme.lower()}://{p.netloc.lower()}"
+    except ValueError:
+        pass
+    return ""
+
+
 def _check_origin_guard(request: Request) -> None:
-    """Reject unauthorized third-party browser origins when ENFORCE_ORIGIN=true."""
+    """Reject unauthorized third-party or null browser origins when ENFORCE_ORIGIN=true."""
     if not settings.enforce_origin:
         return
-    origin = (request.headers.get("origin") or "").rstrip("/")
-    referer = (request.headers.get("referer") or "").rstrip("/")
-    allowed = set(settings.cors_origins)
+    origin_raw = (request.headers.get("origin") or "").strip()
+    origin = _extract_origin_from_url(origin_raw) if origin_raw else ""
+    referer_raw = (request.headers.get("referer") or "").strip()
+    referer_origin = _extract_origin_from_url(referer_raw) if referer_raw else ""
+    allowed = {o.lower().rstrip("/") for o in settings.cors_origins}
 
-    if origin and origin not in allowed:
+    # Reject explicit `Origin: null` (sandboxed iframes / file:// / data:) and any non-allowed origin
+    if origin_raw and (not origin or origin not in allowed):
         raise HTTPException(status_code=403, detail="Origin not authorized for api.thetapane.com.")
-    if not origin and referer:
-        if not any(referer.startswith(a) for a in allowed):
+    if not origin_raw and referer_raw:
+        if not referer_origin or referer_origin not in allowed:
             raise HTTPException(status_code=403, detail="Referer not authorized for api.thetapane.com.")
 
 
@@ -109,9 +127,10 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
+        logger.exception("Upstream market data provider error: %s", exc)
         raise HTTPException(
             status_code=502,
-            detail=f"Market data provider temporarily unavailable: {exc}",
+            detail="Market data provider temporarily unavailable. Please retry shortly.",
         ) from exc
 
     rf_pct = (
@@ -154,7 +173,7 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
         seed_token=seed_token,
     )
 
-    # 3. Exact Euler Risk Attribution (Component, Marginal & Incremental VaR)
+    # 3. Elliptical Euler Risk Attribution (Component, Marginal & Incremental VaR)
     assets_out = []
     for i, meta in enumerate(dataset["assets_meta"]):
         assets_out.append(
@@ -179,15 +198,19 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
     )
     top_contributor = max(attribution, key=lambda r: r["riskSharePct"])
 
-    # 4. Zero-Lookahead 250-Day Rolling Backtest (Kupiec, Christoffersen, Basel Traffic Light)
+    # 4. Zero-Lookahead 250-Day Rolling Backtest (matches live VaR engines & lookback window)
     full_port_returns = dataset["full_returns_matrix"] @ norm_weights
-    backtest = run_rolling_backtest(
-        full_port_returns=full_port_returns,
-        full_dates=dataset["full_dates"],
-        ewma_lambda=payload.ewma_lambda,
-        test_days=250,
-        student_t_df=settings.mc_student_t_df,
-    )
+    try:
+        backtest = run_rolling_backtest(
+            full_port_returns=full_port_returns,
+            full_dates=dataset["full_dates"],
+            ewma_lambda=payload.ewma_lambda,
+            test_days=250,
+            student_t_df=settings.mc_student_t_df,
+            lookback_days=payload.lookback_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # 5. Stress Testing (2008 GFC, Mar 2020 COVID, 2022 Rate Shock + Custom Factor Model)
     stress = compute_stress_suite(
@@ -212,7 +235,7 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
 
     return {
         "status": "ok",
-        "engine": "thetapane-quant-core-v1 (numpy/scipy/yfinance/fred)",
+        "engine": "thetapane-quant-core-v1 (numpy/pandas/yfinance/fred)",
         "data_meta": dataset["data_meta"],
         "rawSum": round(raw_sum, 4),
         "notional": payload.notional_value,
@@ -225,7 +248,7 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
         "ewmaVolPct": round(core["ewma_vol_pct"], 4),
         "volRegimeRatio": round(core["vol_regime_ratio"], 4),
         "maxDrawdownPct": round(core["max_drawdown_pct"], 4),
-        "portBeta": round(core["port_beta"], 4),
+        "portBeta": round(core["port_beta"], 4) if core["port_beta"] is not None else None,
         "sharpe": round(core["sharpe"], 4),
         "sortino": round(core["sortino"], 4),
         "skewness": round(core["skewness"], 4),

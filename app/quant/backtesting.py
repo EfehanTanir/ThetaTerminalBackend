@@ -152,27 +152,40 @@ def run_rolling_backtest(
     ewma_lambda: float = 0.94,
     test_days: int = 250,
     student_t_df: int = 5,
+    lookback_days: int = 252,
 ) -> Dict:
-    """Run strict out-of-sample rolling 1-day 99% VaR backtest over the last 250 trading days.
+    """Run strict out-of-sample rolling 1-day 99% VaR backtest matching live `var_es.py` engines.
 
-    Models compared side-by-side:
-    - `mc`: Adaptive EWMA sigma_{t|t-1} scaled by variance-matched Student-t(df=5) 99% quantile
-    - `hist`: Rolling 250-day Historical Simulation 99% VaR (zero look-ahead)
-    - `param`: Rolling 250-day Gaussian Parametric 99% VaR (z = 2.3263)
+    Models tested side-by-side (all strictly zero look-ahead using returns 0..t-1):
+    - `mc`: EWMA sigma_{t|t-1} + trailing mean, scaled by variance-matched Student-t(df=nu) 99%
+            quantile (exact closed-form M -> inf limit of 1D multivariate Student-t Cholesky MC)
+    - `hist`: Rolling `lookback_days` Historical Simulation 99% VaR (matching dashboard WINDOW)
+    - `param`: EWMA sigma_{t|t-1} + trailing mean Gaussian Parametric 99% VaR (matching live `var_es.py`)
     """
     r = np.asarray(full_port_returns, dtype=float)
     total_len = len(r)
-    T = min(test_days, max(30, total_len - 30))
-    start_idx = total_len - T
+    if total_len < 60:
+        raise ValueError(
+            f"Insufficient return history ({total_len} trading days) for out-of-sample VaR backtesting "
+            "(minimum 60 trading days required)."
+        )
+
+    # Guarantee at least 30 warm-up observations (up to 250 when history allows) and zero look-ahead
+    min_warmup = min(250, max(30, total_len - test_days))
+    T = min(test_days, total_len - min_warmup)
+    if T < 20:
+        min_warmup = max(30, total_len - 30)
+        T = total_len - min_warmup
+    start_idx = total_len - T  # Guaranteed >= 30
 
     # Exact 99% quantile of unit-variance Student-t(nu): t_{0.99, nu} * sqrt((nu - 2) / nu)
     nu = max(3, int(student_t_df))
     z_norm_99 = norm_ppf(0.99)  # 2.326348
     z_t_99 = student_t_ppf_99(nu) * np.sqrt((nu - 2.0) / float(nu))  # ~2.6064 for nu=5
 
-    # Pre-warm scalar EWMA variance up to start_idx (strictly using past returns)
-    init_len = min(20, max(5, start_idx))
-    ewma_var = float(np.var(r[:init_len], ddof=1)) if init_len >= 2 else float(np.var(r, ddof=1))
+    # Pre-warm scalar EWMA variance strictly inside [0, start_idx - 1] (init_len <= start_idx always)
+    init_len = min(20, start_idx)
+    ewma_var = float(np.var(r[:init_len], ddof=1))
     for k in range(init_len, start_idx):
         ewma_var = ewma_lambda * ewma_var + (1.0 - ewma_lambda) * (r[k] ** 2)
 
@@ -181,30 +194,31 @@ def run_rolling_backtest(
     env_param = np.empty(T, dtype=float)
     realized = r[start_idx:]
     bt_dates = full_dates[start_idx:]
+    hist_win = max(30, int(lookback_days))
 
     for i in range(T):
         t = start_idx + i
-        # Strictly past rolling window [t - 250, t - 1]
-        win_start = max(0, t - 250)
+        # Strictly past rolling window [max(0, t - lookback_days), t - 1]
+        win_start = max(0, t - hist_win)
         past = r[win_start:t]
-
-        # 1. Adaptive EWMA + Student-t forecast for day t (using ewma_var from t-1)
+        mu_roll = float(np.mean(past))
         sigma_ewma_t = np.sqrt(max(ewma_var, 1e-12))
-        env_mc[i] = max(1e-4, z_t_99 * sigma_ewma_t)
 
-        # 2. Historical rolling 99% VaR
+        # 1. EWMA + Student-t (matches live MC 1D Student-t Cholesky engine with drift)
+        env_mc[i] = max(1e-4, -mu_roll + z_t_99 * sigma_ewma_t)
+
+        # 2. Historical Simulation rolling `lookback_days` 99% VaR (matches live Hist engine)
         env_hist[i] = max(1e-4, float(np.quantile(-past, 0.99, method="linear")))
 
-        # 3. Rolling Parametric Gaussian 99% VaR
-        sigma_roll = float(np.std(past, ddof=1)) if len(past) >= 2 else sigma_ewma_t
-        mu_roll = float(np.mean(past))
-        env_param[i] = max(1e-4, -mu_roll + z_norm_99 * sigma_roll)
+        # 3. Parametric Gaussian EWMA 99% VaR (matches live Parametric EWMA engine)
+        env_param[i] = max(1e-4, -mu_roll + z_norm_99 * sigma_ewma_t)
 
         # Update EWMA variance AFTER observing realized return r[t] for next day t+1
         ewma_var = ewma_lambda * ewma_var + (1.0 - ewma_lambda) * (r[t] ** 2)
 
     return {
         "dates": bt_dates,
+        "warmupDays": int(start_idx),
         "returnsPct": [round(float(x) * 100.0, 4) for x in realized],
         "envelopesPct": {
             "mc": [round(float(x) * 100.0, 4) for x in env_mc],

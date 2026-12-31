@@ -1,16 +1,20 @@
-"""Euler Risk Decomposition: Component VaR, Marginal VaR & Incremental VaR.
+"""Elliptical Euler Risk Decomposition: Component VaR, Marginal VaR & Incremental VaR.
 
-Exact Mathematical Identities Verified (Drift-Aware Elliptical Euler):
-- Portfolio horizon loss model:
+Methodology & Approximation Scope:
+- Under an elliptical horizon loss model:
       VaR_p(w) = -w^T mu_h + k_tail * sqrt(w^T Sigma_h w)
   where mu_h = mu_daily * h, Sigma_h = Sigma_ewma * h, and k_tail = (VaR_p + w^T mu_h) / sigma_h.
-- Exact Marginal VaR:
+- Elliptical Marginal VaR:
       mVaR_i = d(VaR_p) / d(w_i) = -mu_{h,i} + k_tail * (Sigma_h w)_i / sigma_h
-- Exact Component VaR:
+- Elliptical Component VaR:
       cVaR_i = w_i * mVaR_i
-- Exact Euler Additivity:
-      sum_{i=1}^N cVaR_i === VaR_p  (exact to machine precision, for any horizon h and drift mu)
-- Exact Cash-Substitution Incremental VaR:
+- Additivity Identity:
+      sum_{i=1}^N cVaR_i === VaR_p
+  Note: This decomposition is exact for elliptical distributions (Gaussian / multivariate
+  Student-t with common covariance Sigma_ewma). When scaled to finite-sample Monte Carlo or
+  empirical Historical VaR, it serves as a closed-form elliptical approximation to the true
+  quantile gradient rather than a finite-difference empirical derivative.
+- Cash-Substitution Incremental VaR (elliptical approximation):
       iVaR_i = VaR(w) - VaR(w_{-i, cash})
   where w_{-i, cash} sets position i's weight to 0 (replacing it with risk-free cash).
 """

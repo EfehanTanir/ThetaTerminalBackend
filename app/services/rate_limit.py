@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from fastapi import HTTPException, Request
 
@@ -10,14 +11,26 @@ from app.services.cache import cache
 
 
 def _extract_client_ip(request: Request) -> str:
-    # Prefer Cloudflare's authoritative client IP header when behind Cloudflare Proxy
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()
+    """Extract authoritative client IP without trusting spoofable client headers.
+
+    On Vercel Serverless (`api.thetapane.com`, DNS-only), Vercel's edge overwrites
+    `x-vercel-forwarded-for` so external callers cannot spoof it. We never blindly
+    trust `cf-connecting-ip` on a non-proxied origin.
+    """
+    vercel_ip = request.headers.get("x-vercel-forwarded-for") if os.getenv("VERCEL") else None
+    if vercel_ip:
+        return vercel_ip.split(",")[0].strip()
+
+    # Fall back to direct socket peer IP; only inspect x-forwarded-for if behind local proxy
+    peer = request.client.host if request.client else ""
+    if peer and peer not in ("127.0.0.1", "::1", "localhost"):
+        return peer
+
     xff = request.headers.get("x-forwarded-for")
     if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+        # Rightmost entry is appended by the nearest proxy
+        return xff.split(",")[-1].strip()
+    return peer or "unknown"
 
 
 def enforce_rate_limit(request: Request) -> None:

@@ -3,12 +3,12 @@
 Covers:
 1. 2008 Global Financial Crisis (Sep–Nov 2008 Lehman Collapse)
 2. March 2020 COVID-19 Liquidity Shock (Feb 19 – Mar 23, 2020)
-3. 2022 Global Rate & Duration Shock (Jan – Oct 2022, Fed +425 bps)
+3. 2022 Global Rate & Duration Shock (Jan 3 – Oct 14, 2022 equity trough, Fed +300 bps cumulative)
 4. Custom User Factor Scenario (Global Eq, BIST Eq, Yield Curve bps, FX %, Correlation Compression rho -> 1)
 
-For historical crises, real peak-to-trough asset returns are used when the asset traded during
-that window; for assets listed after the crisis, shocks are imputed transparently via empirical
-multi-factor OLS sensitivities estimated on the active lookback window.
+For historical crises, real cumulative window returns (start-to-end, converted to base_currency)
+are used when the asset traded across the full regime window; for assets listed after or during
+the crisis, shocks are imputed transparently via empirical multi-factor OLS sensitivities.
 """
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ import numpy as np
 from app.quant.metrics import TRADING_DAYS_PER_YEAR, ensure_psd
 
 # Macro benchmark shocks during the 3 historical regimes (fallback for OLS imputation)
+# `volMult` is a regime volatility & Expected Shortfall expansion multiplier.
 CRISIS_FACTOR_SHOCKS = {
-    "gfc2008": {"eqGlobal": -0.46, "eqBist": -0.52, "ratesBps": -180.0, "fxPct": 0.32, "corrMult": 1.48},
-    "covid2020": {"eqGlobal": -0.34, "eqBist": -0.29, "ratesBps": -110.0, "fxPct": 0.14, "corrMult": 1.42},
-    "rates2022": {"eqGlobal": -0.24, "eqBist": 0.12, "ratesBps": 350.0, "fxPct": 0.38, "corrMult": 1.28},
+    "gfc2008": {"eqGlobal": -0.46, "eqBist": -0.52, "ratesBps": -180.0, "fxPct": 0.32, "volMult": 1.48},
+    "covid2020": {"eqGlobal": -0.34, "eqBist": -0.29, "ratesBps": -110.0, "fxPct": 0.14, "volMult": 1.42},
+    "rates2022": {"eqGlobal": -0.24, "eqBist": 0.12, "ratesBps": 300.0, "fxPct": 0.38, "volMult": 1.28},
 }
 
 
@@ -69,11 +70,12 @@ def compute_stressed_covariance(
     corr = cov / np.outer(std, std)
     np.fill_diagonal(corr, 1.0)
 
-    n = len(std)
-    target_corr = np.full((n, n), float(np.clip(corr_stress, 0.0, 0.99)), dtype=float)
+    # One-sided upward compression: never reduce an existing correlation already above corr_stress
+    floor_rho = float(np.clip(corr_stress, 0.0, 0.99))
+    target_corr = np.maximum(corr, floor_rho)
     np.fill_diagonal(target_corr, 1.0)
 
-    # Pull existing correlations halfway-to-fully toward target stress correlation
+    # Pull lower off-diagonal correlations smoothly upward toward floor_rho
     alpha = 0.65 * float(np.clip(corr_stress, 0.0, 1.0))
     stressed_corr = (1.0 - alpha) * corr + alpha * target_corr
     np.fill_diagonal(stressed_corr, 1.0)
@@ -162,7 +164,7 @@ def compute_stress_suite(
         rows.sort(key=lambda r: r["contribPct"])
 
         if key in CRISIS_FACTOR_SHOCKS:
-            vol_mult = CRISIS_FACTOR_SHOCKS[key]["corrMult"]
+            vol_mult = CRISIS_FACTOR_SHOCKS[key]["volMult"]
             stressed_vol_pct = ewma_vol_ann_pct * vol_mult
             stressed_es_pct = mc_es975_pct * vol_mult
         else:

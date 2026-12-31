@@ -34,7 +34,12 @@ from app.quant.metrics import (
     compute_sample_covariance,
 )
 from app.quant.stress import compute_stress_suite, compute_stressed_covariance
-from app.quant.var_es import _acerbi_tasche_var_es, compute_var_es_suite
+from app.quant.var_es import _acerbi_tasche_var_es, _compound_horizon_returns, compute_var_es_suite
+from app.services.market_data import _convert_series_to_base, infer_asset_currency_and_market
+from app.services.rate_limit import _extract_client_ip
+from app.main import _check_origin_guard, _extract_origin_from_url
+from fastapi import HTTPException
+import pandas as pd
 
 
 def test_ewma_multivariate_equals_univariate() -> None:
@@ -95,6 +100,15 @@ def test_lpm2_sortino_and_max_drawdown_exact() -> None:
     r_mono = np.full((30, 1), 0.001)
     res_mono = compute_core_metrics(r_mono, np.array([1.0]), r_mono[:, 0], [f"D{i}" for i in range(30)])
     assert res_mono["calmar"] is None
+    # Flat benchmark (var == 0) -> Beta must honestly return None, NOT silently 1.0
+    assert res_mono["port_beta"] is None
+
+    # Day-1 loss (-10% followed by recoveries) MUST record -10.0% Max Drawdown from initial NAV 1.0
+    r_day1 = np.array([[-0.10], [0.04], [0.03], [0.02], [0.02]])
+    res_day1 = compute_core_metrics(r_day1, np.array([1.0]), r_day1[:, 0], [f"D{i}" for i in range(5)])
+    assert math.isclose(res_day1["max_drawdown_pct"], -10.0, abs_tol=1e-9), (
+        f"Day-1 loss drawdown missed: got {res_day1['max_drawdown_pct']}"
+    )
 
 
 def test_acerbi_tasche_continuous_es() -> None:
@@ -150,6 +164,13 @@ def test_var_es_parametric_frtb_and_student_t_mc() -> None:
         m = out[k]
         assert m["var99Pct"] >= m["var95Pct"]
         assert m["es99Pct"] >= m["es975Pct"]
+
+    # Horizon compounding must raise ValueError when len <= horizon_days (never silently return 1D)
+    try:
+        _compound_horizon_returns(np.array([0.01, -0.02, 0.005]), horizon_days=10)
+        raise AssertionError("Expected ValueError for horizon_days >= len(returns)")
+    except ValueError:
+        pass
 
 
 def test_euler_attribution_exact_additivity_and_hedge_sign() -> None:
@@ -263,6 +284,17 @@ def test_kupiec_christoffersen_basel_and_zero_lookahead() -> None:
             f"Look-ahead bias detected in {model_key} backtest!"
         )
 
+    # Case G: Live-aligned backtest check — MC (Student-t + EWMA + drift) >= Param (Gaussian + EWMA + drift)
+    for m_v, p_v in zip(bt_base["envelopesPct"]["mc"], bt_base["envelopesPct"]["param"]):
+        assert m_v >= p_v - 1e-6, f"Student-t EWMA VaR ({m_v}) < Gaussian EWMA VaR ({p_v})"
+
+    # Case H: Short history (< 60 days) must raise ValueError cleanly (no empty past slice / no look-ahead)
+    try:
+        run_rolling_backtest(full_r[:50], full_dates[:50], ewma_lambda=0.94, test_days=250)
+        raise AssertionError("Expected ValueError for short history (< 60 days)")
+    except ValueError:
+        pass
+
 
 def test_stress_correlation_compression_psd_and_vol_increase() -> None:
     cov = np.array([[0.0004, 0.00005], [0.00005, 0.0004]])
@@ -271,6 +303,12 @@ def test_stress_correlation_compression_psd_and_vol_increase() -> None:
     eigvals = np.linalg.eigvalsh(cov_s)
     assert np.all(eigvals > 0), "Stressed covariance must be positive definite"
     assert float(w @ cov_s @ w) > float(w @ cov @ w), "Correlation compression must increase diversified portfolio variance"
+
+    # One-sided upward stress check: existing correlation 0.92 MUST NOT drop when corr_stress=0.85
+    cov_hi = np.array([[0.0004, 0.000368], [0.000368, 0.0004]])  # rho = 0.92
+    cov_hi_s = compute_stressed_covariance(cov_hi, corr_stress=0.85)
+    rho_after = cov_hi_s[0, 1] / math.sqrt(cov_hi_s[0, 0] * cov_hi_s[1, 1])
+    assert rho_after >= 0.92 - 1e-9, f"Stress reduced existing high correlation: {rho_after} < 0.92"
 
 
 def test_distributions_match_scipy_machine_precision() -> None:
@@ -308,6 +346,76 @@ def test_distributions_match_scipy_machine_precision() -> None:
         abs_tol=1e-12,
     )
 
+
+def test_fx_strict_conversion_and_security_guards() -> None:
+    idx = ["2026-01-01", "2026-01-02"]
+    s_try = pd.Series([350.0, 360.0], index=idx)
+    fx_usdtry = pd.Series([35.0, 36.0], index=idx)
+
+    # Exact TRY -> USD conversion (10.0 USD both days)
+    res_usd = _convert_series_to_base(s_try, "TRY", "USD", {"USDTRY=X": fx_usdtry})
+    assert math.isclose(float(res_usd.iloc[0]), 10.0, abs_tol=1e-9)
+    assert math.isclose(float(res_usd.iloc[1]), 10.0, abs_tol=1e-9)
+
+    # Missing FX MUST raise ValueError (never silently return unconverted TRY as USD!)
+    try:
+        _convert_series_to_base(s_try, "TRY", "USD", {"USDTRY=X": None})
+        raise AssertionError("Expected ValueError when USDTRY=X is missing")
+    except ValueError:
+        pass
+
+    # Unsupported currency MUST raise ValueError
+    try:
+        _convert_series_to_base(s_try, "BRL", "USD", {})
+        raise AssertionError("Expected ValueError for unsupported currency BRL")
+    except ValueError:
+        pass
+
+    # JPY -> USD uses div (JPY=X = JPY per 1 USD)
+    s_jpy = pd.Series([15500.0, 15500.0], index=idx)
+    fx_jpy = pd.Series([155.0, 155.0], index=idx)
+    res_jpy = _convert_series_to_base(s_jpy, "JPY", "USD", {"JPY=X": fx_jpy})
+    assert math.isclose(float(res_jpy.iloc[0]), 100.0, abs_tol=1e-9)
+
+    # Origin parsing security check: must reject prefix-spoofed domains & Origin: null
+    assert _extract_origin_from_url("https://thetapane.com.evil.com/steal") == "https://thetapane.com.evil.com"
+    assert _extract_origin_from_url("https://terminal.thetapane.com/path?a=1") == "https://terminal.thetapane.com"
+
+    # Non-USD crypto pair detection (BTC-TRY, ETH-EUR)
+    assert infer_asset_currency_and_market("BTC-TRY") == ("TRY", "CRYPTO · TRY")
+    assert infer_asset_currency_and_market("ETH-EUR") == ("EUR", "CRYPTO · EUR")
+
+    # Bounded bfill(limit=3) must reject a 10-day missing FX gap instead of fabricating stale rates
+    long_idx = [f"2026-01-{d:02d}" for d in range(1, 15)]
+    s_long = pd.Series([100.0] * len(long_idx), index=long_idx)
+    fx_short = pd.Series([35.0, 35.1], index=["2026-01-13", "2026-01-14"])
+    try:
+        _convert_series_to_base(s_long, "TRY", "USD", {"USDTRY=X": fx_short})
+        raise AssertionError("Expected ValueError for >3-day missing FX prefix")
+    except ValueError:
+        pass
+
+    # Origin: null must be rejected with HTTP 403
+    class _DummyReq:
+        def __init__(self, headers, host="203.0.113.9"):
+            self.headers = headers
+            self.client = type("C", (), {"host": host})()
+
+    try:
+        _check_origin_guard(_DummyReq({"origin": "null"}))
+        raise AssertionError("Expected 403 on Origin: null")
+    except HTTPException as exc:
+        assert exc.status_code == 403
+
+    # Spoofed x-vercel-forwarded-for must be ignored when not running on Vercel (VERCEL env unset)
+    prev_vercel = os.environ.pop("VERCEL", None)
+    try:
+        ip = _extract_client_ip(_DummyReq({"x-vercel-forwarded-for": "1.2.3.4"}, host="198.51.100.7"))
+        assert ip == "198.51.100.7", f"Spoofed x-vercel-forwarded-for was trusted outside Vercel: {ip}"
+    finally:
+        if prev_vercel is not None:
+            os.environ["VERCEL"] = prev_vercel
+
     # Verify exact Student-t(nu=5) PDF formula used in charts.js matches scipy.stats.t.pdf
     sigma = 1.85
     mu = 0.06
@@ -331,6 +439,7 @@ if __name__ == "__main__":
         test_euler_attribution_exact_additivity_and_hedge_sign,
         test_kupiec_christoffersen_basel_and_zero_lookahead,
         test_stress_correlation_compression_psd_and_vol_increase,
+        test_fx_strict_conversion_and_security_guards,
     ]
     for fn in tests:
         fn()

@@ -2,7 +2,9 @@
 
 Eliminates the ~120 MB SciPy runtime dependency for lightweight serverless deployment
 (Vercel 250 MB bundle limit) while preserving full IEEE-754 double-precision parity
-(< 1e-12) against scipy.stats across all risk, FRTB ES, and backtesting functions.
+(< 1e-12) against scipy.stats for Normal PDF/CDF/PPF, chi-square(df=1,2), Binomial CDF,
+Fisher-Pearson moments, and Student-t 99% quantiles for df in 3..10 (exact lookup).
+For df > 10, `student_t_ppf_99` falls back to a 3-term Cornish-Fisher approximation (~1e-5).
 """
 from __future__ import annotations
 
@@ -145,7 +147,7 @@ _T_99_TABLE = {
 
 
 def student_t_ppf_99(df: int) -> float:
-    """Exact 99% quantile of Student-t(df) (uses exact lookup for df 3..10, Cornish-Fisher for higher df)."""
+    """99% quantile of Student-t(df): exact (<1e-15) lookup for df in 3..10; 3-term Cornish-Fisher (~1e-5) for df > 10."""
     if df in _T_99_TABLE:
         return _T_99_TABLE[df]
     z = norm_ppf(0.99)
