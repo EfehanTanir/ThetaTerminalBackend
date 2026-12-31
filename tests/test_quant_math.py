@@ -46,10 +46,11 @@ def test_ewma_multivariate_equals_univariate() -> None:
     cov_T, _ = compute_ewma_covariance(R, lam=lam)
     mv_var = float(w @ cov_T @ w)
 
-    # Independent univariate EWMA on scalar R_p = R @ w with identical 20-day init
+    # Independent univariate EWMA on scalar R_p = R @ w with identical 20-day init (recursion from t=20)
     rp = R @ w
-    u_var = float(np.var(rp[:20], ddof=1))
-    for t in range(T):
+    init_len = 20
+    u_var = float(np.var(rp[:init_len], ddof=1))
+    for t in range(init_len, T):
         u_var = lam * u_var + (1.0 - lam) * (rp[t] ** 2)
 
     assert math.isclose(mv_var, u_var, rel_tol=1e-11, abs_tol=1e-14), (
@@ -77,6 +78,22 @@ def test_lpm2_sortino_and_max_drawdown_exact() -> None:
         f"LPM2 Sortino mismatch: {res['sortino']} vs {expected_sortino}"
     )
     assert math.isclose(res["port_beta"], 1.0, abs_tol=1e-9)
+
+    # Exact CAGR & Calmar Ratio verification (not Sharpe*Vol!)
+    final_wealth = 1.10 * 0.80 * 1.05 * 0.90 * 1.15  # 0.95634
+    expected_cagr_pct = (final_wealth ** (TRADING_DAYS_PER_YEAR / 5.0) - 1.0) * 100.0
+    expected_calmar = expected_cagr_pct / abs(expected_max_dd)
+    assert math.isclose(res["ann_return_pct"], expected_cagr_pct, rel_tol=1e-9)
+    assert math.isclose(res["calmar"], expected_calmar, rel_tol=1e-9)
+
+    # KPI <-> Chart alignment invariants
+    assert math.isclose(res["vol_series_ewma"][-1], res["ewma_vol_pct"], abs_tol=1e-3)
+    assert math.isclose(min(res["dd_series"]), res["max_drawdown_pct"], abs_tol=1e-3)
+
+    # Zero-drawdown monotone asset -> Calmar must be None (never Infinity/NaN)
+    r_mono = np.full((30, 1), 0.001)
+    res_mono = compute_core_metrics(r_mono, np.array([1.0]), r_mono[:, 0], [f"D{i}" for i in range(30)])
+    assert res_mono["calmar"] is None
 
 
 def test_acerbi_tasche_continuous_es() -> None:
@@ -167,6 +184,14 @@ def test_euler_attribution_exact_additivity_and_hedge_sign() -> None:
         f"Expected negative hedge contributions for TLT, got: {tlt}"
     )
 
+    # Drift-aware 10-day Euler attribution must ALSO preserve exact additivity!
+    mu_daily = np.array([0.0008, 0.0005, 0.0014])
+    rows_10d = compute_euler_attribution(
+        meta, w, cov, portfolio_var99_pct=9.80, notional=notional, horizon_days=10, mean_daily_vec=mu_daily
+    )
+    assert math.isclose(sum(r["compVarPct"] for r in rows_10d), 9.80, abs_tol=1e-3)
+    assert math.isclose(sum(r["riskSharePct"] for r in rows_10d), 100.0, abs_tol=1e-2)
+
 
 def test_kupiec_christoffersen_basel_and_zero_lookahead() -> None:
     T = 250
@@ -255,6 +280,18 @@ def test_distributions_match_scipy_machine_precision() -> None:
         rel_tol=1e-12,
         abs_tol=1e-12,
     )
+
+    # Verify exact Student-t(nu=5) PDF formula used in charts.js matches scipy.stats.t.pdf
+    sigma = 1.85
+    mu = 0.06
+    nu = 5
+    t_scale = sigma * math.sqrt((nu - 2.0) / nu)
+    c_t5 = 8.0 / (3.0 * math.pi * math.sqrt(5.0))
+    for x in (-6.0, -3.0, -1.0, 0.0, 0.06, 2.5, 5.0):
+        t_val = (x - mu) / t_scale
+        ours = (c_t5 / t_scale) * ((1.0 + (t_val * t_val) / nu) ** -3)
+        ref = float(stats.t.pdf(x, df=nu, loc=mu, scale=t_scale))
+        assert math.isclose(ours, ref, rel_tol=1e-12, abs_tol=1e-14), f"t5 pdf mismatch at {x}: {ours} vs {ref}"
 
 
 if __name__ == "__main__":

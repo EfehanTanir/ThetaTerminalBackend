@@ -181,17 +181,8 @@ def _fetch_single_series_cached(ticker: str, calendar_days: int) -> Tuple[pd.Ser
     return ser, fetched_at, False
 
 
-def _fetch_crisis_return_cached(ticker: str, crisis_key: str) -> Optional[float]:
-    """Fetch empirical peak-to-trough return during a historical crisis window (cached 7 days)."""
-    if ticker.upper() == "PPF-TR":
-        return {"gfc2008": 0.03, "covid2020": 0.01, "rates2022": 0.16}.get(crisis_key, 0.0)
-
-    cache_key = f"crisis:v1:{crisis_key}:{ticker.upper()}"
-    cached = cache.get_json(cache_key)
-    if isinstance(cached, dict) and "ret" in cached:
-        return cached["ret"]
-
-    start_s, end_s = CRISIS_WINDOWS[crisis_key]
+def _fetch_crisis_series(ticker: str, start_s: str, end_s: str) -> Optional[pd.Series]:
+    """Download adjusted close series for a specific historical crisis window."""
     try:
         df = yf.download(
             tickers=ticker,
@@ -201,22 +192,62 @@ def _fetch_crisis_return_cached(ticker: str, crisis_key: str) -> Optional[float]
             progress=False,
             threads=False,
         )
-        if df is None or df.empty or len(df) < 5:
-            cache.set_json(cache_key, {"ret": None}, settings.crisis_cache_ttl_sec)
+        if df is None or df.empty or len(df) < 3:
             return None
         if isinstance(df.columns, pd.MultiIndex):
             c = df["Close"].iloc[:, 0] if "Close" in df.columns.get_level_values(0) else df.iloc[:, 0]
         else:
             c = df["Close"] if "Close" in df.columns else df.iloc[:, 0]
         c = c.dropna().astype(float)
-        if len(c) < 5 or float(c.iloc[0]) <= 0:
-            cache.set_json(cache_key, {"ret": None}, settings.crisis_cache_ttl_sec)
+        c = c[c > 0]
+        if len(c) < 3:
             return None
-        ret = float((c.iloc[-1] / c.iloc[0]) - 1.0)
-        cache.set_json(cache_key, {"ret": ret}, settings.crisis_cache_ttl_sec)
-        return ret
+        ser = pd.Series(c.values, index=[pd.Timestamp(d).strftime("%Y-%m-%d") for d in c.index], dtype=float)
+        return ser[~ser.index.duplicated(keep="last")].sort_index()
     except Exception:
         return None
+
+
+def _fetch_crisis_return_cached(
+    ticker: str,
+    crisis_key: str,
+    native_ccy: str,
+    base_ccy: str,
+    crisis_fx_cache: Dict[str, Optional[pd.Series]],
+) -> Optional[float]:
+    """Fetch empirical peak-to-trough return during a historical crisis window, converted to base_ccy."""
+    cache_key = f"crisis:v2:{crisis_key}:{ticker.upper()}:{base_ccy}"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, dict) and "ret" in cached:
+        return cached["ret"]
+
+    start_s, end_s = CRISIS_WINDOWS[crisis_key]
+
+    if ticker.upper() == "PPF-TR":
+        local_ret = {"gfc2008": 0.03, "covid2020": 0.01, "rates2022": 0.16}.get(crisis_key, 0.0)
+        if base_ccy == "TRY":
+            cache.set_json(cache_key, {"ret": local_ret}, settings.crisis_cache_ttl_sec)
+            return local_ret
+        ser = pd.Series([100.0, 100.0 * (1.0 + local_ret)], index=[start_s, end_s], dtype=float)
+    else:
+        ser = _fetch_crisis_series(ticker, start_s, end_s)
+        if ser is None or len(ser) < 5:
+            cache.set_json(cache_key, {"ret": None}, settings.crisis_cache_ttl_sec)
+            return None
+
+    if native_ccy != base_ccy:
+        fx_usdtry = crisis_fx_cache.get(f"{crisis_key}:USDTRY=X")
+        fx_eurusd = crisis_fx_cache.get(f"{crisis_key}:EURUSD=X")
+        fx_gbpusd = crisis_fx_cache.get(f"{crisis_key}:GBPUSD=X")
+        ser = _convert_series_to_base(ser, native_ccy, base_ccy, fx_usdtry, fx_eurusd, fx_gbpusd)
+
+    if len(ser) < 2 or float(ser.iloc[0]) <= 0:
+        cache.set_json(cache_key, {"ret": None}, settings.crisis_cache_ttl_sec)
+        return None
+
+    ret = float((ser.iloc[-1] / ser.iloc[0]) - 1.0)
+    cache.set_json(cache_key, {"ret": ret}, settings.crisis_cache_ttl_sec)
+    return ret
 
 
 def _convert_series_to_base(
@@ -330,8 +361,20 @@ def load_aligned_portfolio_dataset(
     fac_bist = bench_conv if bench_ticker == "XU100.IS" else _safe_factor("XU100.IS", "TRY")
     fac_tlt = _safe_factor("TLT", "USD")
 
-    # Align portfolio prices on common business calendar (ffill exchange holidays up to 3 days)
+    # Detect pure-crypto vs equity/mixed calendar to avoid artificial 0% weekend equity returns
+    is_all_crypto = all(
+        infer_asset_currency_and_market(t)[1].startswith("CRYPTO") for t in tickers
+    )
+    ann_days = 365.0 if is_all_crypto else 252.0
+
+    # Align portfolio prices on common calendar:
+    # - Mixed/equity portfolios drop Sat/Sun BEFORE ffill so crypto weekend moves compound into Monday
+    #   without injecting artificial 0.0% weekend returns into equities (~17% vol distortion fix).
+    # - Pure-crypto portfolios preserve 7-day calendar and annualize with sqrt(365).
     price_df = pd.DataFrame(price_cols).sort_index()
+    if not is_all_crypto:
+        dt_idx = pd.to_datetime(price_df.index)
+        price_df = price_df.loc[dt_idx.dayofweek < 5]
     price_df = price_df.ffill(limit=3).dropna()
 
     if len(price_df) < 40:
@@ -361,15 +404,38 @@ def load_aligned_portfolio_dataset(
         "fx": _align_factor(fx_usdtry),
     }
 
-    # Fetch empirical crisis peak-to-trough returns (cached 7d per ticker)
+    # Fetch empirical crisis peak-to-trough returns converted into base_currency (cached 7d)
+    crisis_fx_cache: Dict[str, Optional[pd.Series]] = {}
+    need_fx_ccys = {m["nativeCurrency"] for m in assets_meta if m["nativeCurrency"] != base_currency}
+    if need_fx_ccys:
+        fx_syms = set()
+        if "TRY" in need_fx_ccys or base_currency == "TRY":
+            fx_syms.add("USDTRY=X")
+        if "EUR" in need_fx_ccys or base_currency == "EUR":
+            fx_syms.add("EURUSD=X")
+        if "GBP" in need_fx_ccys:
+            fx_syms.add("GBPUSD=X")
+        for c_key, (start_s, end_s) in CRISIS_WINDOWS.items():
+            for fx_sym in fx_syms:
+                # Only download crisis FX if at least one asset misses the v2 crisis cache
+                if any(
+                    cache.get_json(f"crisis:v2:{c_key}:{m['ticker'].upper()}:{base_currency}") is None
+                    and m["nativeCurrency"] != base_currency
+                    for m in assets_meta
+                ):
+                    crisis_fx_cache[f"{c_key}:{fx_sym}"] = _fetch_crisis_series(fx_sym, start_s, end_s)
+
     empirical_crisis_shocks: Dict[str, Dict[str, Optional[float]]] = {
         "gfc2008": {},
         "covid2020": {},
         "rates2022": {},
     }
     for c_key in CRISIS_WINDOWS:
-        for t in tickers:
-            empirical_crisis_shocks[c_key][t] = _fetch_crisis_return_cached(t, c_key)
+        for meta in assets_meta:
+            t = meta["ticker"]
+            empirical_crisis_shocks[c_key][t] = _fetch_crisis_return_cached(
+                t, c_key, meta["nativeCurrency"], base_currency, crisis_fx_cache
+            )
 
     rf_pct, rf_source = fetch_fred_risk_free_rate(base_currency)
 
@@ -382,6 +448,7 @@ def load_aligned_portfolio_dataset(
 
     return {
         "assets_meta": assets_meta,
+        "ann_days": ann_days,
         "full_returns_matrix": full_ret_df[tickers].values.astype(float),
         "full_dates": [str(d) for d in full_ret_df.index],
         "active_returns_matrix": active_ret_df[tickers].values.astype(float),

@@ -15,6 +15,7 @@ Mathematical conventions (institutional standard):
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Tuple
 import numpy as np
 
@@ -44,30 +45,33 @@ def compute_sample_covariance(returns: np.ndarray) -> np.ndarray:
 
 
 def compute_ewma_covariance(returns: np.ndarray, lam: float = 0.94) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute multivariate RiskMetrics EWMA covariance matrix & scalar daily variance path.
+    """Compute multivariate RiskMetrics EWMA covariance matrix & EOD daily covariance path.
 
     Args:
         returns: Array of shape (T, N) of simple daily asset returns.
         lam: Decay factor (e.g., 0.90, 0.94, 0.97).
 
     Returns:
-        cov_T: Final (N, N) daily EWMA covariance matrix at end of sample.
-        cov_history: Array of shape (T, N, N) of daily EWMA covariance matrices
-                     where cov_history[t] uses information strictly up to t-1 (pre-t forecast)
-                     for zero-lookahead modeling, and cov_T includes the final day T-1.
+        cov_T: Final (N, N) daily EWMA covariance matrix at end of sample (post day T-1).
+        cov_eod: Array of shape (T, N, N) of end-of-day EWMA covariance matrices aligned
+                 so cov_eod[-1] === cov_T (exact match between KPI and chart final point).
+                 Recursion starts at t = init_len (matching backtesting.py with zero
+                 double-counting of the initial warm-up window).
     """
     T, N = returns.shape
     init_len = min(20, max(2, T // 5))
     sigma = compute_sample_covariance(returns[:init_len])
 
-    history = np.empty((T, N, N), dtype=float)
+    cov_eod = np.empty((T, N, N), dtype=float)
     for t in range(T):
-        history[t] = sigma
-        r_vec = returns[t]
-        sigma = lam * sigma + (1.0 - lam) * np.outer(r_vec, r_vec)
+        if t >= init_len:
+            r_vec = returns[t]
+            sigma = lam * sigma + (1.0 - lam) * np.outer(r_vec, r_vec)
+        cov_eod[t] = sigma
 
     cov_T = ensure_psd(sigma)
-    return cov_T, history
+    cov_eod[-1] = cov_T
+    return cov_T, cov_eod
 
 
 def compute_correlation_matrix(cov: np.ndarray) -> np.ndarray:
@@ -87,25 +91,27 @@ def compute_core_metrics(
     dates: List[str],
     ewma_lambda: float = 0.94,
     rf_annual_pct: float = 4.25,
+    ann_days: float = TRADING_DAYS_PER_YEAR,
 ) -> Dict:
-    """Compute full suite of portfolio volatility, drawdown, beta, Sharpe/Sortino, moments, and ENB."""
+    """Compute full suite of portfolio volatility, drawdown, beta, Sharpe/Sortino, Calmar, moments, and ENB."""
     w = np.asarray(weights, dtype=float)
     w = w / np.sum(w)
     T, N = returns_matrix.shape
+    ann = float(ann_days) if ann_days and ann_days > 0 else TRADING_DAYS_PER_YEAR
 
     port_returns = returns_matrix @ w  # Exact linear simple-return aggregation
 
     # 1. Sample & EWMA daily covariance matrices
     cov_hist_daily = compute_sample_covariance(returns_matrix)
-    cov_ewma_daily, cov_ewma_hist = compute_ewma_covariance(returns_matrix, lam=ewma_lambda)
+    cov_ewma_daily, cov_ewma_eod = compute_ewma_covariance(returns_matrix, lam=ewma_lambda)
 
     hist_var_daily = float(w @ cov_hist_daily @ w)
     ewma_var_daily = float(w @ cov_ewma_daily @ w)
 
-    hist_vol_ann = float(np.sqrt(max(hist_var_daily, 1e-16) * TRADING_DAYS_PER_YEAR))
-    ewma_vol_ann = float(np.sqrt(max(ewma_var_daily, 1e-16) * TRADING_DAYS_PER_YEAR))
+    hist_vol_ann = float(np.sqrt(max(hist_var_daily, 1e-16) * ann))
+    ewma_vol_ann = float(np.sqrt(max(ewma_var_daily, 1e-16) * ann))
 
-    # 2. Rolling volatility & Underwater Drawdown series (last 120 trading days for chart)
+    # 2. Rolling 21D volatility & Underwater Drawdown series across FULL active lookback window
     roll_win = min(21, max(5, T // 4))
     hist_vol_series_all = np.empty(T, dtype=float)
     ewma_vol_series_all = np.empty(T, dtype=float)
@@ -117,9 +123,9 @@ def compute_core_metrics(
             sd = float(np.std(window_slice, ddof=1))
         else:
             sd = float(np.sqrt(max(hist_var_daily, 1e-16)))
-        hist_vol_series_all[t] = sd * np.sqrt(TRADING_DAYS_PER_YEAR) * 100.0
+        hist_vol_series_all[t] = sd * np.sqrt(ann) * 100.0
         ewma_vol_series_all[t] = (
-            np.sqrt(max(float(w @ cov_ewma_hist[t] @ w), 1e-16) * TRADING_DAYS_PER_YEAR) * 100.0
+            np.sqrt(max(float(w @ cov_ewma_eod[t] @ w), 1e-16) * ann) * 100.0
         )
 
     # Underwater Drawdown over full active lookback window
@@ -128,11 +134,11 @@ def compute_core_metrics(
     dd_all_pct = ((wealth - running_peak) / np.maximum(running_peak, 1e-16)) * 100.0
     max_drawdown_pct = float(np.min(dd_all_pct))  # <= 0.0
 
-    chart_len = min(120, T)
-    vol_series_hist = [round(float(x), 4) for x in hist_vol_series_all[-chart_len:]]
-    vol_series_ewma = [round(float(x), 4) for x in ewma_vol_series_all[-chart_len:]]
-    dd_series = [round(float(x), 4) for x in dd_all_pct[-chart_len:]]
-    chart_dates = dates[-chart_len:]
+    # Full lookback series so chart trough === KPI Max DD and chart end === KPI EWMA Vol
+    vol_series_hist = [round(float(x), 4) for x in hist_vol_series_all]
+    vol_series_ewma = [round(float(x), 4) for x in ewma_vol_series_all]
+    dd_series = [round(float(x), 4) for x in dd_all_pct]
+    chart_dates = list(dates)
 
     # 3. Portfolio Beta vs aligned benchmark
     bench = np.asarray(benchmark_returns, dtype=float)
@@ -143,14 +149,26 @@ def compute_core_metrics(
     else:
         port_beta = 1.0
 
-    # 4. Annualized Mean Return, Sharpe & Exact LPM2 Sortino
-    rf_daily = (1.0 + rf_annual_pct / 100.0) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
+    # 4. Annualized Geometric Return (CAGR), Calmar, Sharpe & Exact LPM2 Sortino
+    final_wealth = float(wealth[-1]) if T > 0 else 1.0
+    if T > 0 and final_wealth > 0.0:
+        ann_return_pct = (math.pow(final_wealth, ann / float(T)) - 1.0) * 100.0
+    else:
+        ann_return_pct = -100.0
+
+    calmar = (
+        float(ann_return_pct / abs(max_drawdown_pct))
+        if abs(max_drawdown_pct) >= 1e-4
+        else None
+    )
+
+    rf_daily = (1.0 + rf_annual_pct / 100.0) ** (1.0 / ann) - 1.0
     excess_daily = port_returns - rf_daily
     mean_excess_daily = float(np.mean(excess_daily))
     std_excess_daily = float(np.std(excess_daily, ddof=1)) if T > 1 else 1e-8
 
     sharpe = (
-        (mean_excess_daily / std_excess_daily) * np.sqrt(TRADING_DAYS_PER_YEAR)
+        (mean_excess_daily / std_excess_daily) * np.sqrt(ann)
         if std_excess_daily > 1e-12
         else 0.0
     )
@@ -158,7 +176,7 @@ def compute_core_metrics(
     downside_diff = np.minimum(0.0, excess_daily)
     tdd_daily = float(np.sqrt(np.mean(downside_diff ** 2)))  # Exact LPM2 over all T days
     sortino = (
-        (mean_excess_daily / tdd_daily) * np.sqrt(TRADING_DAYS_PER_YEAR)
+        (mean_excess_daily / tdd_daily) * np.sqrt(ann)
         if tdd_daily > 1e-12
         else sharpe
     )
@@ -169,7 +187,7 @@ def compute_core_metrics(
 
     # 6. Correlation Matrix, Diversification Ratio & Effective Number of Bets (ENB)
     corr = compute_correlation_matrix(cov_hist_daily)
-    asset_vols_ann = np.sqrt(np.maximum(np.diag(cov_hist_daily), 1e-16) * TRADING_DAYS_PER_YEAR)
+    asset_vols_ann = np.sqrt(np.maximum(np.diag(cov_hist_daily), 1e-16) * ann)
     weighted_standalone_vol = float(np.sum(w * asset_vols_ann))
     div_ratio = weighted_standalone_vol / max(hist_vol_ann, 1e-12)
     div_benefit_pct = max(0.0, (1.0 - 1.0 / max(div_ratio, 1.0)) * 100.0)
@@ -184,9 +202,12 @@ def compute_core_metrics(
         "port_returns": port_returns,
         "cov_hist_daily": cov_hist_daily,
         "cov_ewma_daily": cov_ewma_daily,
-        "cov_ewma_hist": cov_ewma_hist,
+        "cov_ewma_hist": cov_ewma_eod,
         "mean_daily_vec": np.mean(returns_matrix, axis=0),
         "corr": corr,
+        "ann_days": ann,
+        "ann_return_pct": float(ann_return_pct),
+        "calmar": calmar,
         "hist_vol_ann": hist_vol_ann,
         "ewma_vol_ann": ewma_vol_ann,
         "hist_vol_pct": hist_vol_ann * 100.0,

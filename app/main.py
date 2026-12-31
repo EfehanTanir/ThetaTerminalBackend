@@ -120,7 +120,7 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
         else float(dataset["rf_pct"])
     )
 
-    # 1. Core Risk & Return Metrics (Hist + EWMA Vol, Max DD, Beta, Sharpe, LPM2 Sortino, Moments, Corr)
+    # 1. Core Risk & Return Metrics (Hist + EWMA Vol, Max DD, Beta, Sharpe, LPM2 Sortino, Calmar, Moments, Corr)
     core = compute_core_metrics(
         returns_matrix=dataset["active_returns_matrix"],
         weights=norm_weights,
@@ -128,6 +128,7 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
         dates=dataset["active_dates"],
         ewma_lambda=payload.ewma_lambda,
         rf_annual_pct=rf_pct,
+        ann_days=dataset.get("ann_days", 252.0),
     )
 
     # 2. Tri-Engine VaR (99%) & FRTB Expected Shortfall (97.5%)
@@ -174,6 +175,7 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
         portfolio_var99_pct=float(var_models["mc"]["var99Pct"]),
         notional=payload.notional_value,
         horizon_days=payload.horizon_days,
+        mean_daily_vec=core["mean_daily_vec"],
     )
     top_contributor = max(attribution, key=lambda r: r["riskSharePct"])
 
@@ -216,6 +218,9 @@ def compute_portfolio_risk_suite(payload: RiskSuiteRequest, request: Request):
         "notional": payload.notional_value,
         "assets": assets_out,
         "corr": [[round(float(v), 4) for v in row] for row in core["corr"]],
+        "annDays": int(round(core["ann_days"])),
+        "annReturnPct": round(core["ann_return_pct"], 4),
+        "calmar": round(core["calmar"], 4) if core["calmar"] is not None else None,
         "histVolPct": round(core["hist_vol_pct"], 4),
         "ewmaVolPct": round(core["ewma_vol_pct"], 4),
         "volRegimeRatio": round(core["vol_regime_ratio"], 4),

@@ -166,4 +166,7 @@ def compute_var_es_suite(
         "hist": _pack("hist", h_var95, h_var99, h_es975, h_es99),
         "param": _pack("param", p_var95, p_var99, p_es975, p_es99),
         "mc": _pack("mc", m_var95, m_var99, m_es975, m_es99),
+        "horizonMeanPct": round(mu_h * 100.0, 4),
+        "horizonSigmaPct": round(sigma_h * 100.0, 4),
+        "studentTDf": nu,
     }
